@@ -26,6 +26,15 @@ import net.minecraft.world.item.component.ItemAttributeModifiers;
 import net.minecraft.world.phys.Vec3;
 
 final class EchoFrame {
+	private static final EquipmentSlot[] TRACKED_SLOTS = {
+			EquipmentSlot.MAINHAND,
+			EquipmentSlot.OFFHAND,
+			EquipmentSlot.HEAD,
+			EquipmentSlot.CHEST,
+			EquipmentSlot.LEGS,
+			EquipmentSlot.FEET
+	};
+
 	double x;
 	double y;
 	double z;
@@ -55,10 +64,54 @@ final class EchoFrame {
 	double vehicleZ;
 	float vehicleYaw;
 	float vehiclePitch;
-	Map<String, JsonElement> equipment = new HashMap<>();
-	List<EchoAction> actions = new ArrayList<>();
+	/** Only present on frames where the equipment changed. {@link #gear} always holds the current set. */
+	Map<String, JsonElement> equipment;
+	List<EchoAction> actions = List.of();
 
-	private transient EnumMap<EquipmentSlot, ItemStack> decodedEquipment;
+	transient Gear gear;
+
+	/** A set of equipment, shared by every frame that wears it. */
+	static final class Gear {
+		final Map<String, JsonElement> encoded;
+		private final EnumMap<EquipmentSlot, ItemStack> source;
+		private EnumMap<EquipmentSlot, ItemStack> decoded;
+
+		Gear(Map<String, JsonElement> encoded) {
+			this(encoded, null);
+		}
+
+		private Gear(Map<String, JsonElement> encoded, EnumMap<EquipmentSlot, ItemStack> source) {
+			this.encoded = encoded;
+			this.source = source;
+		}
+
+		private boolean isWornBy(LivingEntity entity) {
+			if (source == null) {
+				return false;
+			}
+			for (EquipmentSlot slot : TRACKED_SLOTS) {
+				if (!ItemStack.matches(source.get(slot), entity.getItemBySlot(slot))) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		private static Gear capture(LivingEntity entity, RegistryAccess registries) {
+			RegistryOps<JsonElement> ops = RegistryOps.create(JsonOps.INSTANCE, registries);
+			Map<String, JsonElement> encoded = new HashMap<>();
+			EnumMap<EquipmentSlot, ItemStack> source = new EnumMap<>(EquipmentSlot.class);
+			for (EquipmentSlot slot : TRACKED_SLOTS) {
+				ItemStack stack = entity.getItemBySlot(slot).copy();
+				source.put(slot, stack);
+				// An item another mod made unsaveable must not take the server down. Show an empty slot instead.
+				ItemStack.OPTIONAL_CODEC.encodeStart(ops, stack)
+						.resultOrPartial(error -> FarlandsEchoes.LOGGER.warn("Could not record the item in {}: {}", slot, error))
+						.ifPresent(json -> encoded.put(slot.getSerializedName(), json));
+			}
+			return new Gear(encoded, source);
+		}
+	}
 
 	static EchoFrame capture(
 			LivingEntity source,
@@ -66,7 +119,8 @@ final class EchoFrame {
 			boolean swingStarted,
 			String recordedSwingHand,
 			int recordedDeathTicks,
-			List<EchoAction> actions
+			List<EchoAction> actions,
+			EchoFrame previous
 	) {
 		EchoFrame frame = new EchoFrame();
 		frame.x = source.getX();
@@ -87,7 +141,7 @@ final class EchoFrame {
 		frame.hurtTime = source.hurtTime;
 		frame.hurtDuration = source.hurtDuration;
 		frame.deathTime = Math.max(source.deathTime, recordedDeathTicks);
-		frame.actions = new ArrayList<>(actions);
+		frame.actions = actions.isEmpty() ? List.of() : new ArrayList<>(actions);
 		if (source instanceof ServerPlayer player) {
 			ServerPlayerGameModeAccessor gameMode = (ServerPlayerGameModeAccessor) player.gameMode;
 			frame.breakingBlock = gameMode.farlandsEchoes$isDestroyingBlock();
@@ -110,13 +164,67 @@ final class EchoFrame {
 			frame.vehiclePitch = vehicle.getXRot();
 		}
 
-		RegistryOps<JsonElement> ops = RegistryOps.create(JsonOps.INSTANCE, registries);
-		for (EquipmentSlot slot : trackedSlots()) {
-			JsonElement encoded = ItemStack.OPTIONAL_CODEC.encodeStart(ops, source.getItemBySlot(slot))
-					.getOrThrow(error -> new IllegalStateException("Could not encode " + slot + ": " + error));
-			frame.equipment.put(slot.getSerializedName(), encoded);
+		if (previous != null && previous.gear.isWornBy(source)) {
+			frame.gear = previous.gear;
+		} else {
+			frame.gear = Gear.capture(source, registries);
+			frame.equipment = frame.gear.encoded;
 		}
 		return frame;
+	}
+
+	/**
+	 * This frame again, but with nothing happening in it. Used while a player is
+	 * offline or in another dimension, so that their echo waits instead of
+	 * repeating its last swing, arrow or block change every tick.
+	 */
+	EchoFrame still() {
+		EchoFrame frame = new EchoFrame();
+		frame.x = x;
+		frame.y = y;
+		frame.z = z;
+		frame.yaw = yaw;
+		frame.pitch = pitch;
+		frame.bodyYaw = bodyYaw;
+		frame.headYaw = headYaw;
+		frame.pose = pose;
+		frame.swingHand = swingHand;
+		frame.useHand = useHand;
+		frame.deathTime = deathTime;
+		frame.vehicleUuid = vehicleUuid;
+		frame.vehicleType = vehicleType;
+		frame.vehicleX = vehicleX;
+		frame.vehicleY = vehicleY;
+		frame.vehicleZ = vehicleZ;
+		frame.vehicleYaw = vehicleYaw;
+		frame.vehiclePitch = vehiclePitch;
+		frame.gear = gear;
+		return frame;
+	}
+
+	/** Restores what is not saved, and shares what loading duplicated. Recordings are far too long for waste per frame. */
+	void afterLoad(EchoFrame previous) {
+		if (previous != null && (equipment == null || equipment.equals(previous.gear.encoded))) {
+			gear = previous.gear;
+			equipment = null;
+		} else {
+			if (equipment == null) {
+				equipment = new HashMap<>();
+			}
+			gear = new Gear(equipment);
+		}
+		if (actions == null || actions.isEmpty()) {
+			actions = List.of();
+		}
+		pose = intern(pose);
+		swingHand = intern(swingHand);
+		useHand = intern(useHand);
+		vehicleUuid = intern(vehicleUuid);
+		vehicleType = intern(vehicleType);
+	}
+
+	private static String intern(String value) {
+		return value == null ? null : value.intern();
 	}
 
 	void applyVisuals(Mannequin echo, RegistryAccess registries) {
@@ -157,14 +265,14 @@ final class EchoFrame {
 	}
 
 	private EnumMap<EquipmentSlot, ItemStack> decodedEquipment(RegistryAccess registries) {
-		if (decodedEquipment != null) {
-			return decodedEquipment;
+		if (gear.decoded != null) {
+			return gear.decoded;
 		}
 
-		decodedEquipment = new EnumMap<>(EquipmentSlot.class);
+		EnumMap<EquipmentSlot, ItemStack> decodedEquipment = new EnumMap<>(EquipmentSlot.class);
 		RegistryOps<JsonElement> ops = RegistryOps.create(JsonOps.INSTANCE, registries);
-		for (EquipmentSlot slot : trackedSlots()) {
-			JsonElement encoded = equipment.get(slot.getSerializedName());
+		for (EquipmentSlot slot : TRACKED_SLOTS) {
+			JsonElement encoded = gear.encoded.get(slot.getSerializedName());
 			if (encoded == null) {
 				decodedEquipment.put(slot, ItemStack.EMPTY);
 				continue;
@@ -182,6 +290,7 @@ final class EchoFrame {
 			}
 			decodedEquipment.put(slot, stack);
 		}
+		gear.decoded = decodedEquipment;
 		return decodedEquipment;
 	}
 
@@ -197,14 +306,4 @@ final class EchoFrame {
 		}
 	}
 
-	private static EquipmentSlot[] trackedSlots() {
-		return new EquipmentSlot[] {
-				EquipmentSlot.MAINHAND,
-				EquipmentSlot.OFFHAND,
-				EquipmentSlot.HEAD,
-				EquipmentSlot.CHEST,
-				EquipmentSlot.LEGS,
-				EquipmentSlot.FEET
-		};
-	}
 }

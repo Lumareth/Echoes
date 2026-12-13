@@ -34,6 +34,9 @@ final class EchoAction {
 	String beforeBlockEntity;
 	String afterBlockEntity;
 
+	private transient BlockState decodedBefore;
+	private transient BlockState decodedAfter;
+
 	static EchoAction use(String hand) {
 		EchoAction action = new EchoAction();
 		action.type = USE;
@@ -99,14 +102,20 @@ final class EchoAction {
 	}
 
 	BlockState before(RegistryAccess registries) {
-		return decodeState(beforeState, registries);
+		if (decodedBefore == null) {
+			decodedBefore = decodeState(beforeState, registries);
+		}
+		return decodedBefore;
 	}
 
 	BlockState after(RegistryAccess registries) {
-		return decodeState(afterState, registries);
+		if (decodedAfter == null) {
+			decodedAfter = decodeState(afterState, registries);
+		}
+		return decodedAfter;
 	}
 
-	private static BlockState decodeState(JsonElement json, RegistryAccess registries) {
+	static BlockState decodeState(JsonElement json, RegistryAccess registries) {
 		RegistryOps<JsonElement> ops = RegistryOps.create(JsonOps.INSTANCE, registries);
 		return BlockState.CODEC.parse(ops, json)
 				.getOrThrow(error -> new IllegalStateException("Could not decode block state: " + error));

@@ -1,17 +1,20 @@
 package com.farlandsechoes;
 
 import com.farlandsechoes.mixin.MannequinAccessor;
+import com.google.gson.ExclusionStrategy;
+import com.google.gson.FieldAttributes;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
 import java.io.IOException;
+import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -19,9 +22,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 import com.mojang.authlib.GameProfile;
+import com.mojang.serialization.JsonOps;
 import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
@@ -54,6 +61,9 @@ import net.minecraft.world.scores.PlayerTeam;
 import net.minecraft.world.scores.Scoreboard;
 import net.minecraft.world.scores.Team;
 import net.minecraft.util.ProblemReporter;
+import net.minecraft.util.Util;
+import net.minecraft.world.Container;
+import net.minecraft.world.level.ChunkPos;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 
 public final class EchoManager {
@@ -65,29 +75,48 @@ public final class EchoManager {
 	public static final String ECHO_PROJECTILE_TAG = "farlands_echoes.projectile";
 	public static final String ECHO_MOUNT_TAG = "farlands_echoes.mount";
 
-	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+	/** Still reads the frames that older versions kept inside echoes.json, but does not write them there. */
+	private static final Gson GSON = new GsonBuilder().setPrettyPrinting()
+			.addSerializationExclusionStrategy(new ExclusionStrategy() {
+				@Override
+				public boolean shouldSkipField(FieldAttributes field) {
+					return field.getDeclaringClass() == SavedEcho.class && field.getName().equals("frames");
+				}
+
+				@Override
+				public boolean shouldSkipClass(Class<?> type) {
+					return false;
+				}
+			}).create();
 	private static final int INVITE_LIFETIME_TICKS = 20 * 60;
 	private static final String NO_COLLISION_TEAM = "fe_no_collision";
 	private static EchoManager instance;
 
 	private final MinecraftServer server;
-	private final Path saveFile;
+	private final EchoStorage storage;
 	private final List<SavedEcho> echoes = new ArrayList<>();
 	private final List<EchoGroup> groups = new ArrayList<>();
 	private final Map<String, MaskProfile> masks = new HashMap<>();
 	private final Set<RecordingSession> recordingSessions = new LinkedHashSet<>();
 	private final Map<UUID, RecordingSession> sessionsByPlayer = new HashMap<>();
 	private final Map<UUID, PendingInvite> pendingInvites = new HashMap<>();
-	private final Map<String, UUID> playbackVehicles = new HashMap<>();
+	private final Map<String, Entity> playbackVehicles = new HashMap<>();
+	/** Every entity this manager spawned and still uses. Anything else carrying our tags is a leftover. */
+	private final Set<Entity> ownEntities = Collections.newSetFromMap(new IdentityHashMap<>());
+	private final List<Entity> strayEntities = new ArrayList<>();
+	private final Map<UUID, Integer> maskRequests = new HashMap<>();
 
 	private EchoSettings settings = new EchoSettings();
 
 	private EchoManager(MinecraftServer server) {
 		this.server = server;
-		this.saveFile = server.getWorldPath(LevelResource.ROOT)
-				.resolve("farlands_echoes")
-				.resolve("echoes.json");
+		this.storage = new EchoStorage(server.getWorldPath(LevelResource.ROOT).resolve("farlands_echoes"));
 		load();
+		for (ServerLevel level : server.getAllLevels()) {
+			for (Entity entity : level.getAllEntities()) {
+				entityLoaded(entity);
+			}
+		}
 	}
 
 	public static EchoManager get() {
@@ -108,6 +137,7 @@ public final class EchoManager {
 	public static void stop(MinecraftServer server) {
 		if (instance != null) {
 			instance.prepareForShutdown();
+			instance.storage.close();
 			instance.save();
 			instance = null;
 		}
@@ -115,6 +145,7 @@ public final class EchoManager {
 
 	public static void tick(MinecraftServer server) {
 		if (instance != null) {
+			instance.removeStrayEntities();
 			instance.maintainFakeMembers();
 			instance.captureTick();
 			instance.playbackTick();
@@ -140,8 +171,7 @@ public final class EchoManager {
 			if (!existing.paused) {
 				return failure("Already recording.");
 			}
-			existing.paused = false;
-			return success("Recording resumed.");
+			return resumeRecording(player);
 		}
 		if (settings.maximumEchoes == 0) {
 			return failure("Echoes are disabled.");
@@ -154,6 +184,11 @@ public final class EchoManager {
 		}
 		if (echoes.size() + tracks.size() > settings.maximumEchoes) {
 			return failure("Too many echoes!");
+		}
+		for (RecordingTrack track : tracks) {
+			if (sessionsByPlayer.containsKey(track.sourceUuid)) {
+				return failure(track.sourceName + " is already being recorded. That recording has to be stopped first.");
+			}
 		}
 
 		RecordingSession session = new RecordingSession(player, tracks, group == null ? null : group.id);
@@ -170,6 +205,21 @@ public final class EchoManager {
 			}
 		}
 		return success("Recording started (" + tracks.size() + ").");
+	}
+
+	public OperationResult resumeRecording(ServerPlayer player) {
+		RecordingSession session = sessionsByPlayer.get(player.getUUID());
+		if (session == null) {
+			return failure("Not recording.");
+		}
+		if (!session.controllerUuid.equals(player.getUUID())) {
+			return failure("Only " + session.controllerName + " can resume it.");
+		}
+		if (!session.paused) {
+			return failure("Not paused.");
+		}
+		session.paused = false;
+		return success("Recording resumed.");
 	}
 
 	public OperationResult pauseRecording(ServerPlayer player) {
@@ -195,26 +245,30 @@ public final class EchoManager {
 		if (!canStopSession(session, player)) {
 			return failure("Only " + session.controllerName + " can stop it.");
 		}
-		for (RecordingTrack track : session.tracks) {
-			if (track.frames.size() < 2) {
+		if (session.recordedTicks < 2) {
 			return failure("Recording too short.");
-			}
 		}
-		if (echoes.size() + session.tracks.size() > settings.maximumEchoes) {
+		// Someone who left right at the start has nothing to show and must not hold up the others.
+		List<RecordingTrack> tracks = session.tracks.stream().filter(track -> !track.frames.isEmpty()).toList();
+		if (echoes.size() + tracks.size() > settings.maximumEchoes) {
 			return failure("Too many echoes!");
 		}
 
 		removeSession(session);
-		int created = 0;
-		for (RecordingTrack track : session.tracks) {
-			if (createPlaybackEcho(track)) {
-				created++;
-			}
+		List<SavedEcho> created = new ArrayList<>();
+		for (RecordingTrack track : tracks) {
+			SavedEcho echo = createEcho(track);
+			echoes.add(echo);
+			created.add(echo);
 		}
-		save();
-		return created == 0
+		findBlockOrigins(created);
+		for (SavedEcho echo : created) {
+			echo.initializeRuntime();
+			storeRecording(echo);
+		}
+		return created.isEmpty()
 				? failure("Could not create echoes.")
-				: success("Saved " + created + " echo(es).");
+				: success("Saved " + created.size() + " echo(es).");
 	}
 
 	public List<String> echoNames(Boolean enabled) {
@@ -265,10 +319,6 @@ public final class EchoManager {
 			return failure("An echo named '" + cleaned + "' already exists.");
 		}
 		echo.name = cleaned;
-		Mannequin entity = resolveEchoEntity(echo);
-		if (entity != null) {
-			applyEntitySettings(echo, entity);
-		}
 		save();
 		return success("Renamed: " + cleaned);
 	}
@@ -278,17 +328,10 @@ public final class EchoManager {
 		if (echo == null) {
 			return failure("Unknown echo: " + name);
 		}
-		resetEchoWorld(echo);
-		cleanupProjectiles(echo);
-		Mannequin entity = resolveEchoEntity(echo);
-		if (entity != null) {
-			clearBreakProgress(echo, entity);
-			detachEchoVehicle(entity);
-			clearCollisionTeam(entity);
-			entity.discard();
-		}
+		removeFromWorld(echo);
 		echoes.remove(echo);
 		save();
+		storage.deleteRecording(echo.id);
 		return success("Deleted: " + echo.name);
 	}
 
@@ -297,23 +340,11 @@ public final class EchoManager {
 			return failure("Deleting all echoes is disabled.");
 		}
 		int count = echoes.size();
-		for (SavedEcho echo : new ArrayList<>(echoes)) {
-			resetEchoWorld(echo);
-			cleanupProjectiles(echo);
-			Mannequin entity = resolveEchoEntity(echo);
-			if (entity != null) {
-				clearBreakProgress(echo, entity);
-				detachEchoVehicle(entity);
-				clearCollisionTeam(entity);
-				entity.discard();
-			}
-		}
-		for (String recordingId : echoes.stream().map(echo -> echo.recordingId)
-				.filter(java.util.Objects::nonNull).distinct().toList()) {
-			cleanupVehicles(recordingId);
-		}
+		List<SavedEcho> deleted = new ArrayList<>(echoes);
+		deleted.forEach(this::removeFromWorld);
 		echoes.clear();
 		save();
+		deleted.forEach(echo -> storage.deleteRecording(echo.id));
 		return success("Deleted " + count + " echo(es).");
 	}
 
@@ -328,16 +359,7 @@ public final class EchoManager {
 		int startFrame = 0;
 		boolean resetOnNextTick = enabled;
 		if (!enabled) {
-			resetEchoWorld(echo);
-			cleanupProjectiles(echo);
-			Mannequin entity = resolveEchoEntity(echo);
-			if (entity != null) {
-				clearBreakProgress(echo, entity);
-				detachEchoVehicle(entity);
-				clearCollisionTeam(entity);
-				entity.discard();
-			}
-			echo.entityUuid = null;
+			removeFromWorld(echo);
 			echo.enabled = false;
 		} else {
 			SavedEcho sibling = activeRecordingSibling(echo);
@@ -345,17 +367,22 @@ public final class EchoManager {
 				startFrame = sibling.frameIndex;
 				resetOnNextTick = false;
 			}
-			echo.enabled = true;
-			echo.frameIndex = startFrame;
-			if (!spawnSavedEcho(echo)) {
-				echo.enabled = false;
-				return failure("Minecraft could not recreate echo '" + echo.name + "'.");
+			if (level(echo.dimension) == null) {
+				return failure("The echo's dimension is unavailable.");
 			}
+			echo.enabled = true;
 		}
 		echo.frameIndex = startFrame;
 		echo.needsReset = resetOnNextTick;
 		save();
 		return success((enabled ? "Enabled: " : "Disabled: ") + echo.name);
+	}
+
+	/** Takes an echo out of the world and puts back the blocks it changed. */
+	private void removeFromWorld(SavedEcho echo) {
+		resetEchoWorld(echo, true);
+		cleanupProjectiles(echo);
+		despawn(echo);
 	}
 
 	private SavedEcho activeRecordingSibling(SavedEcho echo) {
@@ -378,7 +405,7 @@ public final class EchoManager {
 			return failure("Unknown echo: " + name);
 		}
 		echo.settings = settings.copy();
-		applyEntitySettings(echo, resolveEchoEntity(echo));
+		applyEntitySettings(echo, liveEntity(echo));
 		save();
 		return success("Synced: " + echo.name);
 	}
@@ -386,7 +413,7 @@ public final class EchoManager {
 	public OperationResult syncAllEchoes() {
 		for (SavedEcho echo : echoes) {
 			echo.settings = settings.copy();
-			applyEntitySettings(echo, resolveEchoEntity(echo));
+			applyEntitySettings(echo, liveEntity(echo));
 		}
 		save();
 		return success("Synced " + echoes.size() + " echo(es).");
@@ -401,7 +428,7 @@ public final class EchoManager {
 		if (level == null || echo.frames.isEmpty()) {
 			return failure("The echo's dimension is unavailable.");
 		}
-		Mannequin entity = resolveEchoEntity(echo);
+		Mannequin entity = liveEntity(echo);
 		EchoFrame frame = echo.frames.get(Math.min(echo.frameIndex, echo.frames.size() - 1));
 		double x = entity == null ? frame.x : entity.getX();
 		double y = entity == null ? frame.y : entity.getY();
@@ -415,10 +442,21 @@ public final class EchoManager {
 		if (!cleaned.matches("[A-Za-z0-9_]{1,16}")) {
 			return failure("Invalid player name.");
 		}
-		GameProfile targetProfile = fetchProfile(cleaned);
-		if (targetProfile == null) {
-			return failure("Profile not found: " + cleaned);
-		}
+		UUID uuid = player.getUUID();
+		int request = maskRequests.merge(uuid, 1, Integer::sum);
+		lookUpProfile(cleaned, profile -> {
+			ServerPlayer online = server.getPlayerList().getPlayer(uuid);
+			if (online == null || maskRequests.get(uuid) != request) {
+				return;
+			}
+			OperationResult result = profile == null ? failure("Profile not found: " + cleaned) : applyMask(online, profile);
+			online.sendSystemMessage(Component.literal(result.message())
+					.withStyle(result.success() ? ChatFormatting.WHITE : ChatFormatting.RED));
+		});
+		return success("Looking up " + cleaned + "...");
+	}
+
+	private OperationResult applyMask(ServerPlayer player, GameProfile targetProfile) {
 		MaskProfile previous = masks.get(player.getUUID().toString());
 		MaskProfile mask = new MaskProfile();
 		mask.name = targetProfile.name();
@@ -435,12 +473,13 @@ public final class EchoManager {
 			} else {
 				masks.put(player.getUUID().toString(), previous);
 			}
-			FarlandsEchoes.LOGGER.error("Could not apply mask {} to {}", cleaned, player.getUUID(), exception);
+			FarlandsEchoes.LOGGER.error("Could not apply mask {} to {}", mask.name, player.getUUID(), exception);
 			return failure("Mask failed. Check the server log.");
 		}
 	}
 
 	public OperationResult clearMask(ServerPlayer player) {
+		maskRequests.merge(player.getUUID(), 1, Integer::sum);
 		MaskProfile removed = masks.remove(player.getUUID().toString());
 		if (removed == null) {
 			return failure("No mask set.");
@@ -590,7 +629,7 @@ public final class EchoManager {
 			return failure(targetName + " is already in your echo group.");
 		}
 
-		ServerPlayer target = server.getPlayerList().getPlayerByName(targetName);
+		ServerPlayer target = findOnlinePlayer(targetName);
 		if (target != null) {
 			if (findGroup(target.getUUID()) != null) {
 				return failure(target.getScoreboardName() + " is already in another echo group.");
@@ -610,6 +649,20 @@ public final class EchoManager {
 			return failure("That player is offline and AllowFakePlayers is false.");
 		}
 		return createFakeGroupMember(group, leader, targetName);
+	}
+
+	/** Tab completion offers masked names, so both the real and the masked name have to work. */
+	private ServerPlayer findOnlinePlayer(String name) {
+		ServerPlayer exact = server.getPlayerList().getPlayerByName(name);
+		if (exact != null) {
+			return exact;
+		}
+		for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+			if (player.getScoreboardName().equalsIgnoreCase(name)) {
+				return player;
+			}
+		}
+		return null;
 	}
 
 	public OperationResult acceptInvite(ServerPlayer player) {
@@ -641,21 +694,21 @@ public final class EchoManager {
 	}
 
 	public void markUse(ServerPlayer player, InteractionHand hand) {
-		RecordingTrack track = trackFor(player.getUUID());
+		RecordingTrack track = trackFor(player);
 		if (track != null) {
 			queueSwing(track, hand);
 		}
 	}
 
 	public void markSwing(ServerPlayer player) {
-		RecordingTrack track = trackFor(player.getUUID());
+		RecordingTrack track = trackFor(player);
 		if (track != null) {
 			queueSwing(track, InteractionHand.MAIN_HAND);
 		}
 	}
 
 	public void markAttack(ServerPlayer player, InteractionHand hand, Entity target) {
-		RecordingTrack track = trackFor(player.getUUID());
+		RecordingTrack track = trackFor(player);
 		if (track != null) {
 			queueSwing(track, hand);
 			track.pendingActions.add(EchoAction.attack(target, hand.name()));
@@ -671,7 +724,7 @@ public final class EchoManager {
 	}
 
 	public void watchBlockInteraction(ServerPlayer player, BlockHitResult hit) {
-		RecordingTrack track = trackFor(player.getUUID());
+		RecordingTrack track = trackFor(player);
 		if (track == null || !(player.level() instanceof ServerLevel level)) {
 			return;
 		}
@@ -695,21 +748,21 @@ public final class EchoManager {
 	public void notePlayerBlockTouch(BlockPos pos) {
 		String key = blockKey(pos);
 		for (SavedEcho echo : echoes) {
-			if (echo.originalBlocks.containsKey(key)) {
+			if (echo.blockOrigins.containsKey(key)) {
 				echo.externallyTouchedBlocks.add(key);
 			}
 		}
 	}
 
 	public void watchBlockAttack(ServerPlayer player, BlockPos pos) {
-		RecordingTrack track = trackFor(player.getUUID());
+		RecordingTrack track = trackFor(player);
 		if (track != null && player.level() instanceof ServerLevel level) {
 			watchBlock(track, level, pos);
 		}
 	}
 
 	public void markBlockBroken(ServerPlayer player, BlockPos pos, BlockState before, BlockEntity blockEntity) {
-		RecordingTrack track = trackFor(player.getUUID());
+		RecordingTrack track = trackFor(player);
 		if (track == null || !(player.level() instanceof ServerLevel level)) {
 			return;
 		}
@@ -724,7 +777,7 @@ public final class EchoManager {
 	}
 
 	public void watchBlockUpdate(ServerPlayer player, BlockPos pos) {
-		RecordingTrack track = trackFor(player.getUUID());
+		RecordingTrack track = trackFor(player);
 		if (track != null && player.level() instanceof ServerLevel level) {
 			watchBlock(track, level, pos);
 		}
@@ -734,7 +787,7 @@ public final class EchoManager {
 		if (!(entity instanceof Projectile projectile) || !(projectile.getOwner() instanceof ServerPlayer owner)) {
 			return;
 		}
-		RecordingTrack track = trackFor(owner.getUUID());
+		RecordingTrack track = trackFor(owner);
 		if (track == null) {
 			return;
 		}
@@ -749,93 +802,109 @@ public final class EchoManager {
 		while (iterator.hasNext()) {
 			RecordingSession session = iterator.next();
 			if (server.getPlayerList().getPlayer(session.controllerUuid) == null) {
-				removeSessionMappings(session);
 				iterator.remove();
+				removeSessionMappings(session);
+				for (RecordingTrack track : session.tracks) {
+					ServerPlayer participant = track.fake ? null : server.getPlayerList().getPlayer(track.sourceUuid);
+					if (participant != null) {
+						participant.sendSystemMessage(Component.literal(session.controllerName
+								+ " left, so the echo recording was discarded.").withStyle(ChatFormatting.RED));
+					}
+				}
 				continue;
 			}
 			if (session.paused) {
 				continue;
 			}
 			for (RecordingTrack track : session.tracks) {
-				LivingEntity source = resolveTrackEntity(track);
-				if (source == null) {
-					if (!track.frames.isEmpty()) {
-						track.frames.add(track.frames.getLast());
-					}
-					continue;
-				}
-				collectBlockChanges(track, source.level());
-				boolean swingStarted = track.pendingSwing
-						|| (track.swingCooldown <= 0 && source.swinging && !track.wasSwinging);
-				if (swingStarted) {
-					track.swingCooldown = 6;
-				}
-				if (source.isDeadOrDying()) {
-					track.recordedDeathTicks = Math.min(20, track.recordedDeathTicks + 1);
-				} else {
-					track.recordedDeathTicks = 0;
-				}
-				track.frames.add(EchoFrame.capture(source, server.registryAccess(), swingStarted,
-						track.pendingSwingHand, track.recordedDeathTicks, track.pendingActions));
-				snapshotVehicle(track, source.getVehicle());
-				track.pendingActions.clear();
-				track.pendingSwing = false;
-				track.pendingSwingHand = null;
-				if (track.swingCooldown > 0) {
-					track.swingCooldown--;
-				}
-				track.wasSwinging = source.swinging;
+				captureTrack(session, track);
 			}
+			session.recordedTicks++;
 		}
 	}
 
-	private void playbackTick() {
-		updatePlaybackVehicleVisibility();
-		for (SavedEcho saved : echoes) {
-			if (!saved.isEnabled()) {
-				Mannequin leftover = resolveEchoEntity(saved);
-				if (leftover != null) {
-					clearCollisionTeam(leftover);
-					leftover.discard();
-					saved.entityUuid = null;
-				}
-				continue;
+	private void captureTrack(RecordingSession session, RecordingTrack track) {
+		LivingEntity source = resolveTrackEntity(track);
+		if (source == null || !track.isIn(source.level())) {
+			if (source instanceof ServerPlayer player && !track.toldAboutDimension) {
+				track.toldAboutDimension = true;
+				player.sendSystemMessage(Component.literal(
+						"Echoes stay in one dimension. Yours will stand still until you come back.")
+						.withStyle(ChatFormatting.YELLOW));
 			}
-			if (saved.frames == null || saved.frames.isEmpty()) {
+			track.watchedBlocks.clear();
+			track.pendingActions.clear();
+			track.pendingSwing = false;
+			if (!track.frames.isEmpty()) {
+				track.frames.add(track.frames.getLast().still());
+			}
+			return;
+		}
+		collectBlockChanges(track, source.level());
+		boolean swingStarted = track.pendingSwing
+				|| (track.swingCooldown <= 0 && source.swinging && !track.wasSwinging);
+		if (swingStarted) {
+			track.swingCooldown = 6;
+		}
+		if (source.isDeadOrDying()) {
+			track.recordedDeathTicks = Math.min(20, track.recordedDeathTicks + 1);
+		} else {
+			track.recordedDeathTicks = 0;
+		}
+		EchoFrame frame = EchoFrame.capture(source, server.registryAccess(), swingStarted,
+				track.pendingSwingHand, track.recordedDeathTicks, track.pendingActions,
+				track.frames.isEmpty() ? null : track.frames.getLast());
+		if (track.frames.isEmpty() && session.recordedTicks > 0) {
+			// Came in late: fill up the start so that every echo of the group has the same length.
+			EchoFrame waiting = frame.still();
+			waiting.equipment = frame.equipment;
+			frame.equipment = null;
+			track.frames.add(waiting);
+			for (int tick = 1; tick < session.recordedTicks; tick++) {
+				track.frames.add(waiting.still());
+			}
+		}
+		track.frames.add(frame);
+		snapshotVehicle(track, source.getVehicle());
+		track.pendingActions.clear();
+		track.pendingSwing = false;
+		track.pendingSwingHand = null;
+		if (track.swingCooldown > 0) {
+			track.swingCooldown--;
+		}
+		track.wasSwinging = source.swinging;
+	}
+
+	/**
+	 * Every enabled echo advances by one frame, whether or not anybody is near. That keeps
+	 * the echoes of a group in step. The entity only exists while the chunk it stands in is
+	 * loaded, and the mod never loads a chunk just to play an echo in it.
+	 */
+	private void playbackTick() {
+		discardUnusedVehicles();
+		for (SavedEcho saved : echoes) {
+			if (!saved.isEnabled() || !saved.hasFrames()) {
 				continue;
 			}
 			ServerLevel level = level(saved.dimension);
-			Mannequin echo = resolveEchoEntity(saved);
-			if (level == null || echo == null) {
+			if (level == null) {
 				continue;
 			}
-			applyEntitySettings(saved, echo);
-			if (saved.needsReset) {
-				resetEchoWorld(saved);
-				cleanupProjectiles(saved);
-				saved.needsReset = false;
-			}
+			EchoFrame frame = saved.frames.get(saved.frameIndex);
 			try {
-				if (saved.swingTicks > 0) {
-					saved.swingTicks--;
+				if (saved.needsReset) {
+					resetEchoWorld(saved, false);
+					cleanupProjectiles(saved);
+					saved.needsReset = false;
 				}
-				EchoFrame frame = saved.frames.get(saved.frameIndex);
-				applyVehicleFrame(saved, echo, level, frame);
-				frame.applyVisuals(echo, server.registryAccess());
-				if (frame.swing) {
-					startSwing(saved, EchoFrame.parseHand(frame.swingHand));
+				if (!isLoaded(level, frame.x, frame.z)) {
+					despawn(saved);
+				} else if (liveEntity(saved) != null || spawnEcho(saved, level, frame)) {
+					playFrame(saved, saved.entity, level, frame);
 				}
-				applyBreakProgress(saved, echo, level, frame);
-				for (EchoAction action : frame.actions) {
-					if (frame.swing && EchoAction.USE.equals(action.type)) {
-						continue;
-					}
-					playAction(saved, echo, level, action);
-				}
-				applyEntitySettings(saved, echo);
 			} catch (RuntimeException exception) {
 				saved.enabled = false;
-				applyEntitySettings(saved, echo);
+				despawn(saved);
 				FarlandsEchoes.LOGGER.error("Disabled malformed echo '{}' instead of crashing playback", saved.name, exception);
 				continue;
 			}
@@ -845,6 +914,88 @@ public final class EchoManager {
 				saved.needsReset = true;
 			}
 		}
+	}
+
+	private void playFrame(SavedEcho saved, Mannequin echo, ServerLevel level, EchoFrame frame) {
+		if (saved.swingTicks > 0) {
+			saved.swingTicks--;
+		}
+		applyVehicleFrame(saved, echo, level, frame);
+		frame.applyVisuals(echo, server.registryAccess());
+		if (frame.swing) {
+			startSwing(saved, EchoFrame.parseHand(frame.swingHand));
+		}
+		applyBreakProgress(saved, echo, level, frame);
+		for (EchoAction action : frame.actions) {
+			if (frame.swing && EchoAction.USE.equals(action.type)) {
+				continue;
+			}
+			playAction(saved, echo, level, action);
+		}
+		applyEntitySettings(saved, echo);
+	}
+
+	private static boolean isLoaded(ServerLevel level, double x, double z) {
+		int chunkX = SectionPos.blockToSectionCoord(x);
+		int chunkZ = SectionPos.blockToSectionCoord(z);
+		return level.getChunkSource().getChunkNow(chunkX, chunkZ) != null
+				&& level.areEntitiesLoaded(ChunkPos.asLong(chunkX, chunkZ));
+	}
+
+	private static Mannequin liveEntity(SavedEcho saved) {
+		return saved.entity == null || saved.entity.isRemoved() ? null : saved.entity;
+	}
+
+	private boolean addOwnEntity(ServerLevel level, Entity entity) {
+		ownEntities.add(entity);
+		if (level.addFreshEntity(entity)) {
+			return true;
+		}
+		ownEntities.remove(entity);
+		return false;
+	}
+
+	private void discardOwnEntity(Entity entity) {
+		ownEntities.remove(entity);
+		entity.discard();
+	}
+
+	private void despawn(SavedEcho saved) {
+		if (saved.entity == null) {
+			return;
+		}
+		clearBreakProgress(saved, saved.entity);
+		clearCollisionTeam(saved.entity);
+		discardOwnEntity(saved.entity);
+		saved.entity = null;
+	}
+
+	/**
+	 * Older versions saved echoes, fake players and mounts with the world, and could leave
+	 * any number of copies behind. They are cleared as soon as their chunk loads.
+	 */
+	public void entityLoaded(Entity entity) {
+		if (EchoEntityState.isManaged(entity) && !ownEntities.contains(entity)) {
+			strayEntities.add(entity);
+		}
+	}
+
+	private void removeStrayEntities() {
+		if (strayEntities.isEmpty()) {
+			return;
+		}
+		for (Entity stray : strayEntities) {
+			if (stray.isRemoved()) {
+				continue;
+			}
+			if (stray instanceof Container container) {
+				container.clearContent();
+			}
+			clearCollisionTeam(stray);
+			stray.discard();
+		}
+		FarlandsEchoes.LOGGER.info("Cleared {} leftover echo entities", strayEntities.size());
+		strayEntities.clear();
 	}
 
 	private void playAction(SavedEcho saved, Mannequin echo, ServerLevel level, EchoAction action) {
@@ -879,7 +1030,7 @@ public final class EchoManager {
 					&& attacker.recordingId.equals(candidate.recordingId)
 					&& targetUuid != null
 					&& targetUuid.equals(candidate.sourceUuid)) {
-				Mannequin echoTarget = resolveEchoEntity(candidate);
+				Mannequin echoTarget = liveEntity(candidate);
 				if (echoTarget != null) {
 					return echoTarget;
 				}
@@ -923,9 +1074,11 @@ public final class EchoManager {
 			return;
 		}
 		String key = vehicleKey(saved.recordingId, frame.vehicleUuid);
-		level.getChunkAt(BlockPos.containing(frame.vehicleX, frame.vehicleY, frame.vehicleZ));
-		Entity vehicle = resolvePlaybackVehicle(key, level);
-		if (vehicle == null) {
+		if (!isLoaded(level, frame.vehicleX, frame.vehicleZ)) {
+			return;
+		}
+		Entity vehicle = playbackVehicles.get(key);
+		if (vehicle == null || vehicle.isRemoved()) {
 			Identifier typeId = Identifier.tryParse(frame.vehicleType);
 			EntityType<?> type = typeId == null ? null : BuiltInRegistries.ENTITY_TYPE.getValue(typeId);
 			if (type == null) {
@@ -937,7 +1090,6 @@ public final class EchoManager {
 			}
 			loadVehicleSnapshot(vehicle, saved.vehicleData.get(frame.vehicleUuid));
 			vehicle.addTag(ECHO_MOUNT_TAG);
-			vehicle.addTag(mountKeyTag(key));
 			vehicle.setCustomName(Component.empty().withStyle(style -> style
 					.withInsertion(EchoEntityState.mountMarker())));
 			vehicle.setCustomNameVisible(false);
@@ -945,15 +1097,12 @@ public final class EchoManager {
 			vehicle.setNoGravity(true);
 			vehicle.noPhysics = true;
 			vehicle.setSilent(true);
-			if (!level.addFreshEntity(vehicle)) {
+			vehicle.setPos(frame.vehicleX, frame.vehicleY, frame.vehicleZ);
+			if (!addOwnEntity(level, vehicle)) {
 				return;
 			}
-			playbackVehicles.put(key, vehicle.getUUID());
+			playbackVehicles.put(key, vehicle);
 		}
-		vehicle.setInvisible(false);
-		vehicle.setCustomName(Component.empty().withStyle(style -> style
-				.withInsertion(EchoEntityState.mountMarker())));
-		vehicle.setCustomNameVisible(false);
 		vehicle.setPos(frame.vehicleX, frame.vehicleY, frame.vehicleZ);
 		vehicle.setYRot(frame.vehicleYaw);
 		vehicle.setXRot(frame.vehiclePitch);
@@ -964,30 +1113,36 @@ public final class EchoManager {
 		}
 	}
 
-	private void updatePlaybackVehicleVisibility() {
+	/** Mounts only exist while an echo rides them and the place is loaded. */
+	private void discardUnusedVehicles() {
+		if (playbackVehicles.isEmpty()) {
+			return;
+		}
 		Set<String> activeKeys = new HashSet<>();
 		for (SavedEcho saved : echoes) {
-			if (!saved.isEnabled() || saved.frames == null || saved.frames.isEmpty() || saved.recordingId == null) {
+			if (!saved.isEnabled() || !saved.hasFrames()) {
 				continue;
 			}
-			EchoFrame frame = saved.frames.get(Math.min(saved.frameIndex, saved.frames.size() - 1));
-			if (frame.vehicleUuid != null) {
+			EchoFrame frame = saved.frames.get(saved.frameIndex);
+			ServerLevel level = level(saved.dimension);
+			if (frame.vehicleUuid != null && level != null && isLoaded(level, frame.vehicleX, frame.vehicleZ)) {
 				activeKeys.add(vehicleKey(saved.recordingId, frame.vehicleUuid));
 			}
 		}
-		for (Map.Entry<String, UUID> entry : playbackVehicles.entrySet()) {
-			for (ServerLevel level : server.getAllLevels()) {
-				Entity vehicle = level.getEntityInAnyDimension(entry.getValue());
-				if (vehicle != null && EchoEntityState.isMount(vehicle)) {
-					vehicle.setInvisible(!activeKeys.contains(entry.getKey()));
-					break;
-				}
+		playbackVehicles.entrySet().removeIf(entry -> {
+			if (activeKeys.contains(entry.getKey())) {
+				return false;
 			}
-		}
+			discardOwnEntity(entry.getValue());
+			return true;
+		});
 	}
 
 	private void playBlockChange(SavedEcho saved, Mannequin echo, ServerLevel level, EchoAction action) {
 		BlockPos pos = action.blockPos();
+		if (!level.isLoaded(pos)) {
+			return;
+		}
 		BlockState before = action.before(server.registryAccess());
 		BlockState after = action.after(server.registryAccess());
 		if (!level.getBlockState(pos).equals(before)) {
@@ -1002,13 +1157,8 @@ public final class EchoManager {
 		} else {
 			level.setBlock(pos, after, 3);
 		}
-			saved.expectedBlocks.put(blockKey(pos), action.afterState);
+		saved.changedBlocks.add(blockKey(pos));
 		applyBlockEntitySnapshot(level, pos, action.afterBlockEntity);
-		if (action.afterBlockEntity == null) {
-			saved.expectedBlockEntities.remove(blockKey(pos));
-		} else {
-			saved.expectedBlockEntities.put(blockKey(pos), action.afterBlockEntity);
-		}
 	}
 
 	private void spawnProjectile(SavedEcho saved, Mannequin echo, ServerLevel level, EchoAction action) {
@@ -1038,21 +1188,12 @@ public final class EchoManager {
 		projectile.setCustomName(Component.empty().withStyle(style -> style
 				.withInsertion(EchoEntityState.projectileMarker())));
 		projectile.setCustomNameVisible(false);
-		if (level.addFreshEntity(projectile)) {
-			saved.spawnedProjectiles.add(projectile.getUUID());
+		if (addOwnEntity(level, projectile)) {
+			saved.spawnedProjectiles.add(projectile);
 		}
 	}
 
-	private boolean createPlaybackEcho(RecordingTrack track) {
-		ServerLevel level = level(track.dimension);
-		if (level == null) {
-			return false;
-		}
-		Mannequin entity = EntityType.MANNEQUIN.create(level, EntitySpawnReason.COMMAND);
-		if (entity == null) {
-			return false;
-		}
-
+	private SavedEcho createEcho(RecordingTrack track) {
 		SavedEcho saved = new SavedEcho();
 		saved.id = UUID.randomUUID().toString();
 		saved.numericId = allocateEchoId();
@@ -1060,7 +1201,6 @@ public final class EchoManager {
 		saved.recordingId = track.recordingId;
 		saved.sourceUuid = track.sourceUuid.toString();
 		saved.recordingParticipants = new ArrayList<>(track.recordingParticipants);
-		saved.entityUuid = entity.getUUID().toString();
 		saved.dimension = track.dimension;
 		saved.sourceName = track.sourceName;
 		saved.mainArm = track.mainArm.name();
@@ -1068,30 +1208,20 @@ public final class EchoManager {
 		saved.vehicleData = new HashMap<>(track.vehicleData);
 		saved.settings = settings.copy();
 		saved.enabled = true;
-		saved.initializeRuntime();
-
-		entity.addTag(ECHO_TAG);
-		entity.addTag("farlands_echoes.id." + saved.id);
-		entity.setInvulnerable(true);
-		entity.setNoGravity(true);
-		entity.setSilent(true);
-		entity.setMainArm(track.mainArm);
-		ResolvableProfile profile = track.resolvedProfile != null
-				? ResolvableProfile.createResolved(track.resolvedProfile)
-				: ResolvableProfile.createUnresolved(track.profileName);
-		((MannequinAccessor) entity).farlandsEchoes$setProfile(profile);
-		track.frames.getFirst().applyVisuals(entity, server.registryAccess());
-		echoes.add(saved);
-		applyEntitySettings(saved, entity);
-		level.addFreshEntity(entity);
-		return true;
+		if (track.resolvedProfile != null) {
+			saved.rememberProfile(track.resolvedProfile);
+		}
+		return saved;
 	}
 
-	private boolean spawnSavedEcho(SavedEcho saved) {
-		ServerLevel level = level(saved.dimension);
-		if (level == null || saved.frames == null || saved.frames.isEmpty()) {
-			return false;
-		}
+	private void storeRecording(SavedEcho echo) {
+		storage.writeRecording(echo.id, echo.frames, () -> {
+			echo.stored = true;
+			runOnServer(this::save);
+		});
+	}
+
+	private boolean spawnEcho(SavedEcho saved, ServerLevel level, EchoFrame frame) {
 		Mannequin entity = EntityType.MANNEQUIN.create(level, EntitySpawnReason.COMMAND);
 		if (entity == null) {
 			return false;
@@ -1106,12 +1236,21 @@ public final class EchoManager {
 		} catch (IllegalArgumentException | NullPointerException ignored) {
 			entity.setMainArm(net.minecraft.world.entity.HumanoidArm.RIGHT);
 		}
-		((MannequinAccessor) entity).farlandsEchoes$setProfile(resolveProfile(saved.sourceName, null));
-		saved.frames.get(Math.min(saved.frameIndex, saved.frames.size() - 1))
-				.applyVisuals(entity, server.registryAccess());
-		saved.entityUuid = entity.getUUID().toString();
+		((MannequinAccessor) entity).farlandsEchoes$setHideDescription(true);
+		ResolvableProfile known = saved.knownProfile();
+		if (known != null) {
+			((MannequinAccessor) entity).farlandsEchoes$setProfile(known);
+		} else {
+			showProfile(entity, saved.sourceName, saved::rememberProfile);
+		}
+		frame.applyVisuals(entity, server.registryAccess());
 		applyEntitySettings(saved, entity);
-		return level.addFreshEntity(entity);
+		if (!addOwnEntity(level, entity)) {
+			clearCollisionTeam(entity);
+			return false;
+		}
+		saved.entity = entity;
+		return true;
 	}
 
 	private void applyEntitySettings(SavedEcho saved, Mannequin entity) {
@@ -1137,8 +1276,6 @@ public final class EchoManager {
 						entity.deathTime,
 						entity.hurtTime))));
 		entity.setCustomNameVisible(saved.isEnabled() && saved.settings.echoNameTags);
-		entity.setInvisible(!saved.isEnabled());
-		((MannequinAccessor) entity).farlandsEchoes$setHideDescription(true);
 	}
 
 	private void updateCollisionTeam(Entity entity, boolean collides) {
@@ -1166,31 +1303,69 @@ public final class EchoManager {
 		}
 	}
 
-	private void resetEchoWorld(SavedEcho saved) {
+	/**
+	 * Puts back the blocks this echo changed. Blocks in unloaded chunks stay on the list
+	 * for the next loop, unless {@code loadChunks} asks for the job to be finished now.
+	 */
+	private void resetEchoWorld(SavedEcho saved, boolean loadChunks) {
 		ServerLevel level = level(saved.dimension);
 		if (level == null) {
 			return;
 		}
-		for (Map.Entry<String, JsonElement> entry : saved.originalBlocks.entrySet()) {
-			BlockPos pos = parseBlockKey(entry.getKey());
-			if (pos == null) {
+		Iterator<String> iterator = saved.changedBlocks.iterator();
+		while (iterator.hasNext()) {
+			String key = iterator.next();
+			BlockPos pos = parseBlockKey(key);
+			if (pos != null && !loadChunks && !level.isLoaded(pos)) {
+				continue;
+			}
+			iterator.remove();
+			JsonElement origin = saved.blockOrigins.get(key);
+			if (pos == null || origin == null || saved.externallyTouchedBlocks.contains(key)) {
 				continue;
 			}
 			try {
-				EchoAction decoder = new EchoAction();
-				decoder.afterState = entry.getValue();
-				BlockState original = decoder.after(server.registryAccess());
-				if (!saved.externallyTouchedBlocks.contains(entry.getKey())) {
-					level.setBlock(pos, original, 3);
-					applyBlockEntitySnapshot(level, pos, saved.originalBlockEntities.get(entry.getKey()));
-				}
+				level.setBlock(pos, EchoAction.decodeState(origin, server.registryAccess()), 3);
+				applyBlockEntitySnapshot(level, pos, saved.blockEntityOrigins.get(key));
 			} catch (RuntimeException exception) {
 				FarlandsEchoes.LOGGER.warn("Could not reset block {} for echo {}", pos, saved.name, exception);
 			}
 		}
-		saved.expectedBlocks.clear();
-		saved.expectedBlockEntities.clear();
-		saved.externallyTouchedBlocks.clear();
+		saved.externallyTouchedBlocks.retainAll(saved.changedBlocks);
+	}
+
+	/**
+	 * Works out what the touched blocks looked like before the recording. Members of a group
+	 * can edit the same block, so the earliest change of any of them decides for all.
+	 */
+	private static void findBlockOrigins(List<SavedEcho> recording) {
+		Map<String, JsonElement> blocks = new HashMap<>();
+		Map<String, String> blockEntities = new HashMap<>();
+		int length = recording.stream().mapToInt(echo -> echo.frames.size()).max().orElse(0);
+		for (SavedEcho echo : recording) {
+			echo.blockOrigins = new LinkedHashMap<>();
+			echo.blockEntityOrigins = new HashMap<>();
+		}
+		for (int index = 0; index < length; index++) {
+			for (SavedEcho echo : recording) {
+				if (index >= echo.frames.size()) {
+					continue;
+				}
+				for (EchoAction action : echo.frames.get(index).actions) {
+					if (!EchoAction.BLOCK_CHANGE.equals(action.type)) {
+						continue;
+					}
+					String key = blockKey(action.blockPos());
+					if (blocks.putIfAbsent(key, action.beforeState) == null && action.beforeBlockEntity != null) {
+						blockEntities.put(key, action.beforeBlockEntity);
+					}
+					echo.blockOrigins.putIfAbsent(key, blocks.get(key));
+					if (blockEntities.containsKey(key)) {
+						echo.blockEntityOrigins.put(key, blockEntities.get(key));
+					}
+				}
+			}
+		}
 	}
 
 	private String blockEntitySnapshot(BlockEntity blockEntity) {
@@ -1223,16 +1398,16 @@ public final class EchoManager {
 	}
 
 	private void cleanupProjectiles(SavedEcho saved) {
-		for (UUID uuid : saved.spawnedProjectiles) {
-			for (ServerLevel level : server.getAllLevels()) {
-				Entity entity = level.getEntityInAnyDimension(uuid);
-				if (entity != null && entity.getTags().contains(ECHO_PROJECTILE_TAG)) {
-					entity.discard();
-					break;
-				}
-			}
-		}
+		saved.spawnedProjectiles.forEach(this::discardOwnEntity);
 		saved.spawnedProjectiles.clear();
+	}
+
+	/** The echo's mount is for show. With its cargo it would hand out a copy of every item when it disappears. */
+	private static void stripVehicle(CompoundTag tag) {
+		for (String field : List.of("UUID", "Pos", "Motion", "Rotation", "Passengers", "Leash", "leash",
+				"Items", "LootTable", "LootTableSeed")) {
+			tag.remove(field);
+		}
 	}
 
 	private void snapshotVehicle(RecordingTrack track, Entity vehicle) {
@@ -1247,9 +1422,7 @@ public final class EchoManager {
 			TagValueOutput output = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, server.registryAccess());
 			vehicle.saveWithoutId(output);
 			CompoundTag tag = output.buildResult();
-			for (String field : List.of("UUID", "Pos", "Motion", "Rotation", "Passengers", "Leash")) {
-				tag.remove(field);
-			}
+			stripVehicle(tag);
 			track.vehicleData.put(uuid, tag.toString());
 		} catch (RuntimeException exception) {
 			FarlandsEchoes.LOGGER.warn("Could not snapshot ridden entity {}", vehicle.getType(), exception);
@@ -1262,51 +1435,10 @@ public final class EchoManager {
 		}
 		try {
 			CompoundTag tag = TagParser.parseCompoundFully(snbt);
+			stripVehicle(tag);
 			vehicle.load(TagValueInput.create(ProblemReporter.DISCARDING, server.registryAccess(), tag));
 		} catch (Exception exception) {
 			FarlandsEchoes.LOGGER.warn("Could not restore a recorded ridden entity; using its default appearance", exception);
-		}
-	}
-
-	private Entity resolvePlaybackVehicle(String key, ServerLevel expectedLevel) {
-		UUID uuid = playbackVehicles.get(key);
-		if (uuid != null) {
-			Entity entity = expectedLevel.getEntityInAnyDimension(uuid);
-			if (entity != null && EchoEntityState.isMount(entity)) {
-				return entity;
-			}
-		}
-		String keyTag = mountKeyTag(key);
-		for (Entity entity : expectedLevel.getAllEntities()) {
-			if (entity.getTags().contains(keyTag) && EchoEntityState.isMount(entity)) {
-				playbackVehicles.put(key, entity.getUUID());
-				return entity;
-			}
-		}
-		playbackVehicles.remove(key);
-		return null;
-	}
-
-	private static String mountKeyTag(String key) {
-		return "farlands_echoes.mount_key." + key;
-	}
-
-	private void cleanupVehicles(String recordingId) {
-		String prefix = recordingId + "|";
-		Iterator<Map.Entry<String, UUID>> iterator = playbackVehicles.entrySet().iterator();
-		while (iterator.hasNext()) {
-			Map.Entry<String, UUID> entry = iterator.next();
-			if (!entry.getKey().startsWith(prefix)) {
-				continue;
-			}
-			for (ServerLevel level : server.getAllLevels()) {
-				Entity entity = level.getEntityInAnyDimension(entry.getValue());
-				if (entity != null && EchoEntityState.isMount(entity)) {
-					entity.discard();
-					break;
-				}
-			}
-			iterator.remove();
 		}
 	}
 
@@ -1318,33 +1450,24 @@ public final class EchoManager {
 		saved.lastBreakPos = null;
 	}
 
-	private void detachEchoVehicle(Mannequin echo) {
-		Entity vehicle = echo.getVehicle();
-		if (vehicle == null || !EchoEntityState.isMount(vehicle)) {
-			return;
-		}
-		echo.stopRiding();
-		if (vehicle.getPassengers().isEmpty()) {
-			UUID uuid = vehicle.getUUID();
-			vehicle.discard();
-			playbackVehicles.values().removeIf(uuid::equals);
-		}
-	}
-
 	private static String vehicleKey(String recordingId, String sourceVehicleUuid) {
 		return recordingId + "|" + sourceVehicleUuid;
 	}
 
 	private void prepareForShutdown() {
-		for (String recordingId : echoes.stream().map(echo -> echo.recordingId).filter(java.util.Objects::nonNull).toList()) {
-			cleanupVehicles(recordingId);
-		}
 		for (SavedEcho echo : echoes) {
-			resetEchoWorld(echo);
+			resetEchoWorld(echo, false);
 			cleanupProjectiles(echo);
-			echo.frameIndex = 0;
-			echo.needsReset = true;
+			despawn(echo);
 		}
+		playbackVehicles.values().forEach(this::discardOwnEntity);
+		playbackVehicles.clear();
+		for (EchoGroup group : groups) {
+			for (GroupMember member : group.members) {
+				removeFakeMemberEntity(member);
+			}
+		}
+		removeStrayEntities();
 	}
 
 	private List<RecordingTrack> recordingTracksFor(ServerPlayer initiator) {
@@ -1373,25 +1496,10 @@ public final class EchoManager {
 		if (!targetName.matches("[A-Za-z0-9_]{1,16}")) {
 			return failure("Fake player names must be valid Minecraft profile names.");
 		}
-		Mannequin fake = EntityType.MANNEQUIN.create(leader.level(), EntitySpawnReason.COMMAND);
-		if (fake == null) {
+		GroupMember member = GroupMember.fake(targetName, leader);
+		if (!spawnFakeMember(member, leader.level())) {
 			return failure("Minecraft could not create the fake player entity.");
 		}
-		fake.addTag(FAKE_PLAYER_TAG);
-		setTag(fake, FAKE_ATTACKABLE_TAG, settings.attackFakePlayers);
-		fake.setInvulnerable(!settings.attackFakePlayers);
-		fake.setNoGravity(false);
-		fake.setSilent(true);
-		fake.setPos(leader.position());
-		fake.setYRot(leader.getYRot());
-		fake.setXRot(leader.getXRot());
-		fake.setCustomName(Component.literal(targetName).withStyle(style -> style
-				.withInsertion(EchoEntityState.fakeMarker(settings.attackFakePlayers))));
-		fake.setCustomNameVisible(true);
-		((MannequinAccessor) fake).farlandsEchoes$setProfile(resolveProfile(targetName, null));
-		((MannequinAccessor) fake).farlandsEchoes$setHideDescription(true);
-		leader.level().addFreshEntity(fake);
-		GroupMember member = GroupMember.fake(targetName, fake);
 		group.members.add(member);
 		save();
 		return success("Added fake player " + targetName + ".");
@@ -1420,79 +1528,123 @@ public final class EchoManager {
 	}
 
 	private void load() {
-		if (!Files.exists(saveFile)) {
+		if (!Files.exists(storage.index)) {
 			return;
 		}
-		try {
-			SaveData data = GSON.fromJson(Files.readString(saveFile, StandardCharsets.UTF_8), SaveData.class);
-			if (data == null) {
-				return;
+		SaveData data;
+		try (Reader reader = Files.newBufferedReader(storage.index, StandardCharsets.UTF_8)) {
+			data = GSON.fromJson(reader, SaveData.class);
+		} catch (IOException | RuntimeException exception) {
+			// The next save replaces this file. Keep what is left of it.
+			FarlandsEchoes.LOGGER.error("Could not load echoes from {}", storage.index, exception);
+			storage.backUpIndex("damaged");
+			return;
+		}
+		if (data == null) {
+			return;
+		}
+		settings = data.settings == null ? new EchoSettings() : data.settings;
+		settings.sanitize();
+		if (data.groups != null) {
+			groups.addAll(data.groups);
+		}
+		if (data.masks != null) {
+			masks.putAll(data.masks);
+		}
+		if (data.echoes != null) {
+			loadEchoes(data.echoes);
+		}
+		FarlandsEchoes.LOGGER.info("Loaded {} saved echoes and {} groups", echoes.size(), groups.size());
+	}
+
+	private void loadEchoes(List<SavedEcho> saved) {
+		if (saved.stream().anyMatch(SavedEcho::hasFrames)) {
+			FarlandsEchoes.LOGGER.info("Moving recordings from an older version into their own files");
+			storage.backUpIndex("before-upgrade");
+		}
+		saved.parallelStream().forEach(echo -> {
+			if (!echo.hasFrames()) {
+				try {
+					echo.frames = storage.readRecording(echo.id);
+					echo.stored = true;
+				} catch (IOException | RuntimeException exception) {
+					FarlandsEchoes.LOGGER.error("Could not load the recording of echo '{}', leaving it out", echo.name, exception);
+					return;
+				}
 			}
-			settings = data.settings == null ? new EchoSettings() : data.settings;
-			settings.sanitize();
-			if (data.echoes != null) {
-				echoes.addAll(data.echoes);
+			EchoFrame previous = null;
+			for (EchoFrame frame : echo.frames) {
+				frame.afterLoad(previous);
+				previous = frame;
 			}
-			if (data.groups != null) {
-				groups.addAll(data.groups);
+		});
+		Set<Integer> claimedIds = new HashSet<>();
+		Map<String, List<SavedEcho>> recordings = new LinkedHashMap<>();
+		for (SavedEcho echo : saved) {
+			if (!echo.hasFrames()) {
+				continue;
 			}
-			if (data.masks != null) {
-				masks.putAll(data.masks);
+			if (echo.id == null || echo.id.isBlank()) {
+				echo.id = UUID.randomUUID().toString();
 			}
-			Set<Integer> claimedIds = new HashSet<>();
-			for (SavedEcho echo : echoes) {
-				if (echo.numericId <= 0) {
-					try {
-						int legacyId = Integer.parseInt(echo.name);
-						if (legacyId > 0 && !claimedIds.contains(legacyId)) {
-							echo.numericId = legacyId;
-						}
-					} catch (NumberFormatException | NullPointerException ignored) {
+			if (echo.numericId <= 0) {
+				try {
+					int legacyId = Integer.parseInt(echo.name);
+					if (legacyId > 0 && !claimedIds.contains(legacyId)) {
+						echo.numericId = legacyId;
 					}
+				} catch (NumberFormatException | NullPointerException ignored) {
 				}
-				if (echo.numericId <= 0 || claimedIds.contains(echo.numericId)) {
-					echo.numericId = firstFreeId(claimedIds);
-				}
-				claimedIds.add(echo.numericId);
-				if (echo.name == null || echo.name.isBlank()) {
-					echo.name = Integer.toString(echo.numericId);
-				}
-				if (echo.sourceName == null || echo.sourceName.isBlank()) {
-					echo.sourceName = echo.ownerName == null || echo.ownerName.isBlank() ? echo.name : echo.ownerName;
-				}
-				if (echo.recordingId == null || echo.recordingId.isBlank()) {
-					echo.recordingId = echo.id;
-				}
-				if (echo.vehicleData == null) {
-					echo.vehicleData = new HashMap<>();
-				}
-				if (echo.settings == null) {
-					echo.settings = settings.copy();
-				}
-				if (echo.enabled == null) {
-					echo.enabled = true;
-				}
-				echo.initializeRuntime();
 			}
-			FarlandsEchoes.LOGGER.info("Loaded {} saved echoes and {} groups", echoes.size(), groups.size());
-		} catch (Exception exception) {
-			FarlandsEchoes.LOGGER.error("Could not load echoes from {}", saveFile, exception);
+			if (echo.numericId <= 0 || claimedIds.contains(echo.numericId)) {
+				echo.numericId = firstFreeId(claimedIds);
+			}
+			claimedIds.add(echo.numericId);
+			if (echo.name == null || echo.name.isBlank()) {
+				echo.name = Integer.toString(echo.numericId);
+			}
+			if (echo.sourceName == null || echo.sourceName.isBlank()) {
+				echo.sourceName = echo.ownerName == null || echo.ownerName.isBlank() ? echo.name : echo.ownerName;
+			}
+			if (echo.recordingId == null || echo.recordingId.isBlank()) {
+				echo.recordingId = echo.id;
+			}
+			if (echo.vehicleData == null) {
+				echo.vehicleData = new HashMap<>();
+			}
+			if (echo.settings == null) {
+				echo.settings = settings.copy();
+			}
+			if (echo.enabled == null) {
+				echo.enabled = true;
+			}
+			echoes.add(echo);
+			recordings.computeIfAbsent(echo.recordingId, ignored -> new ArrayList<>()).add(echo);
+		}
+		for (List<SavedEcho> recording : recordings.values()) {
+			if (recording.stream().anyMatch(echo -> echo.blockOrigins == null || echo.blockEntityOrigins == null)) {
+				findBlockOrigins(recording);
+			}
+		}
+		for (SavedEcho echo : echoes) {
+			echo.initializeRuntime();
+			if (!echo.stored) {
+				storeRecording(echo);
+			}
 		}
 	}
 
-	private void save() {
-		try {
-			Files.createDirectories(saveFile.getParent());
-			Path temporary = saveFile.resolveSibling(saveFile.getFileName() + ".tmp");
-			Files.writeString(temporary, GSON.toJson(new SaveData(this)), StandardCharsets.UTF_8);
-			try {
-				Files.move(temporary, saveFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-			} catch (IOException unsupportedAtomicMove) {
-				Files.move(temporary, saveFile, StandardCopyOption.REPLACE_EXISTING);
+	/** Runs later on the server thread, unless the server has stopped by then. */
+	private void runOnServer(Runnable action) {
+		server.execute(() -> {
+			if (instance == this) {
+				action.run();
 			}
-		} catch (IOException exception) {
-			FarlandsEchoes.LOGGER.error("Could not save echoes to {}", saveFile, exception);
-		}
+		});
+	}
+
+	private void save() {
+		storage.writeIndex(new SaveData(this), GSON);
 	}
 
 	private void removeSession(RecordingSession session) {
@@ -1512,62 +1664,27 @@ public final class EchoManager {
 		return group != null && group.isLeader(player.getUUID());
 	}
 
-	private RecordingTrack trackFor(UUID playerUuid) {
-		RecordingSession session = sessionsByPlayer.get(playerUuid);
-		return session == null || session.paused ? null : session.track(playerUuid);
+	private RecordingTrack trackFor(ServerPlayer player) {
+		RecordingSession session = sessionsByPlayer.get(player.getUUID());
+		RecordingTrack track = session == null || session.paused ? null : session.track(player.getUUID());
+		return track != null && track.isIn(player.level()) ? track : null;
 	}
 
 	private LivingEntity resolveTrackEntity(RecordingTrack track) {
 		if (!track.fake) {
 			return server.getPlayerList().getPlayer(track.sourceUuid);
 		}
-		ServerLevel level = level(track.dimension);
-		if (level == null) {
-			return null;
-		}
-		Entity entity = level.getEntityInAnyDimension(track.sourceUuid);
-		return entity instanceof LivingEntity living ? living : null;
+		return resolveGroupMemberEntity(track.member);
 	}
 
-	private Mannequin resolveEchoEntity(SavedEcho echo) {
-		ServerLevel level = level(echo.dimension);
-		if (level == null || echo.entityUuid == null) {
-			return null;
-		}
-		try {
-			UUID uuid = UUID.fromString(echo.entityUuid);
-			Entity entity = level.getEntityInAnyDimension(uuid);
-			if (entity == null && echo.frames != null && !echo.frames.isEmpty()) {
-				EchoFrame frame = echo.frames.get(Math.min(echo.frameIndex, echo.frames.size() - 1));
-				level.getChunkAt(BlockPos.containing(frame.x, frame.y, frame.z));
-				entity = level.getEntityInAnyDimension(uuid);
-			}
-			return entity instanceof Mannequin mannequin ? mannequin : null;
-		} catch (IllegalArgumentException exception) {
-			return null;
-		}
-	}
-
-	private LivingEntity resolveGroupMemberEntity(GroupMember member) {
-		if (!member.fake || member.entityUuid == null || member.dimension == null) {
-			return null;
-		}
-		ServerLevel level = level(member.dimension);
-		if (level == null) {
-			return null;
-		}
-		try {
-			Entity entity = level.getEntityInAnyDimension(UUID.fromString(member.entityUuid));
-			return entity instanceof LivingEntity living ? living : null;
-		} catch (IllegalArgumentException exception) {
-			return null;
-		}
+	private static LivingEntity resolveGroupMemberEntity(GroupMember member) {
+		return member.entity == null || member.entity.isRemoved() ? null : member.entity;
 	}
 
 	private void removeFakeMemberEntity(GroupMember member) {
-		LivingEntity entity = resolveGroupMemberEntity(member);
-		if (entity != null) {
-			entity.discard();
+		if (member.entity != null) {
+			discardOwnEntity(member.entity);
+			member.entity = null;
 		}
 	}
 
@@ -1645,18 +1762,15 @@ public final class EchoManager {
 		if (mask == null) {
 			return;
 		}
-		GameProfile target = fetchProfile(mask.name);
-		if (target == null) {
-			FarlandsEchoes.LOGGER.warn("Could not restore mask {} for {}", mask.name, player.getScoreboardName());
-			return;
-		}
-		updateGroupMemberName(player.getUUID(), target.name());
-		try {
-			refreshMaskDisplay(player);
-			broadcastMask(player.getUUID(), target);
-		} catch (RuntimeException exception) {
-			FarlandsEchoes.LOGGER.error("Could not restore mask {} for {}", mask.name, player.getUUID(), exception);
-		}
+		updateGroupMemberName(player.getUUID(), mask.name);
+		refreshMaskDisplay(player);
+		lookUpProfile(mask.name, target -> {
+			if (target == null) {
+				FarlandsEchoes.LOGGER.warn("Could not restore the skin of mask {} for {}", mask.name, player.getUUID());
+			} else if (maskFor(player.getUUID()) == mask) {
+				broadcastMask(player.getUUID(), target);
+			}
+		});
 	}
 
 	public void playerDisconnected(ServerPlayer player) {
@@ -1664,7 +1778,8 @@ public final class EchoManager {
 	}
 
 	public String maskedName(UUID uuid) {
-		MaskProfile mask = maskFor(uuid);
+		// Asked for every player name the server handles, so skip the lookup when nobody is masked.
+		MaskProfile mask = masks.isEmpty() ? null : maskFor(uuid);
 		return mask == null ? null : mask.name;
 	}
 
@@ -1685,29 +1800,33 @@ public final class EchoManager {
 		return candidate;
 	}
 
-	private ResolvableProfile resolveProfile(String name, GameProfile fallback) {
-		GameProfile resolved = fetchProfile(name);
-		if (resolved == null) {
-			resolved = fallback;
-		}
-		return resolved == null
-				? ResolvableProfile.createUnresolved(name)
-				: ResolvableProfile.createResolved(resolved);
+	/** Shows a skin by name at once and fills in the full profile when it arrives. */
+	private void showProfile(Mannequin entity, String name, Consumer<GameProfile> onFound) {
+		((MannequinAccessor) entity).farlandsEchoes$setProfile(ResolvableProfile.createUnresolved(name));
+		lookUpProfile(name, profile -> {
+			if (profile == null) {
+				return;
+			}
+			onFound.accept(profile);
+			if (!entity.isRemoved()) {
+				((MannequinAccessor) entity).farlandsEchoes$setProfile(ResolvableProfile.createResolved(profile));
+			}
+		});
 	}
 
-	private GameProfile fetchProfile(String name) {
-		try {
-			GameProfile profile = server.services().profileResolver().fetchByName(name).orElse(null);
-			if (profile == null) {
-				return null;
-			}
-			com.mojang.authlib.yggdrasil.ProfileResult full =
-					server.services().sessionService().fetchProfile(profile.id(), true);
-			return full == null || full.profile() == null ? profile : full.profile();
-		} catch (RuntimeException exception) {
-			FarlandsEchoes.LOGGER.warn("Could not resolve Minecraft profile {}", name, exception);
-			return null;
-		}
+	/**
+	 * Asks Mojang for a profile without making the server wait for the answer. Minecraft
+	 * caches the results. {@code onResult} runs on the server thread and gets null if the
+	 * profile does not exist or could not be fetched.
+	 */
+	private void lookUpProfile(String name, Consumer<GameProfile> onResult) {
+		CompletableFuture.supplyAsync(
+				() -> server.services().profileResolver().fetchByName(name).orElse(null), Util.nonCriticalIoPool())
+				.exceptionally(exception -> {
+					FarlandsEchoes.LOGGER.warn("Could not resolve Minecraft profile {}", name, exception);
+					return null;
+				})
+				.thenAccept(profile -> runOnServer(() -> onResult.accept(profile)));
 	}
 
 	private void refreshMaskDisplay(ServerPlayer changed) {
@@ -1719,16 +1838,18 @@ public final class EchoManager {
 		if (!ServerPlayNetworking.canSend(player, MaskSyncPayload.TYPE)) {
 			return;
 		}
-		for (Map.Entry<String, MaskProfile> entry : masks.entrySet()) {
-			try {
-				GameProfile profile = fetchProfile(entry.getValue().name);
-				if (profile != null) {
-					ServerPlayNetworking.send(player, new MaskSyncPayload(
-							UUID.fromString(entry.getKey()), ResolvableProfile.createResolved(profile)));
-				}
-			} catch (IllegalArgumentException ignored) {
-				// Ignore malformed legacy UUID entries.
+		// Players who are offline announce their mask when they join.
+		for (ServerPlayer online : server.getPlayerList().getPlayers()) {
+			MaskProfile mask = maskFor(online.getUUID());
+			if (mask == null) {
+				continue;
 			}
+			lookUpProfile(mask.name, profile -> {
+				if (profile != null && maskFor(online.getUUID()) == mask && !player.hasDisconnected()) {
+					ServerPlayNetworking.send(player, new MaskSyncPayload(
+							online.getUUID(), ResolvableProfile.createResolved(profile)));
+				}
+			});
 		}
 	}
 
@@ -1767,42 +1888,39 @@ public final class EchoManager {
 			Iterator<GroupMember> iterator = group.members.iterator();
 			while (iterator.hasNext()) {
 				GroupMember member = iterator.next();
-				LivingEntity fake = resolveGroupMemberEntity(member);
 				if (!member.fake) {
 					continue;
 				}
-				if (fake == null) {
-					ServerLevel memberLevel = level(member.dimension);
-					if (memberLevel != null && member.anchorSet) {
-						memberLevel.getChunkAt(BlockPos.containing(member.anchorX, 0.0, member.anchorZ));
-						fake = resolveGroupMemberEntity(member);
-						if (fake == null) {
-							fake = respawnFakeMember(member, memberLevel);
-							changed |= fake != null;
-						}
-					}
-					if (fake == null) {
-						// Keep the saved member. Its dimension or chunk may become available later.
-						continue;
-					}
-				}
-				if (fake.isDeadOrDying() || fake.isRemoved()) {
+				Mannequin fake = member.entity;
+				if (fake != null && fake.isDeadOrDying()) {
+					// Minecraft plays the death animation and removes the entity itself.
+					ownEntities.remove(fake);
 					iterator.remove();
 					changed = true;
 					continue;
 				}
-				fake.addTag(FAKE_PLAYER_TAG);
-				fake.setNoGravity(false);
-				setTag(fake, FAKE_ATTACKABLE_TAG, settings.attackFakePlayers);
-				fake.setInvulnerable(!settings.attackFakePlayers);
-				fake.setCustomName(Component.literal(member.name).withStyle(style -> style
-						.withInsertion(EchoEntityState.fakeMarker(settings.attackFakePlayers))));
+				ServerLevel level = level(member.dimension);
+				if (level == null) {
+					continue;
+				}
+				if (fake == null || fake.isRemoved()) {
+					// While the area is unloaded the member only exists as saved data.
+					if (isLoaded(level, member.anchorX, member.anchorZ)) {
+						spawnFakeMember(member, level);
+					}
+					continue;
+				}
 				member.anchorX = fake.getX();
 				member.anchorY = fake.getY();
 				member.anchorZ = fake.getZ();
 				member.anchorYSet = true;
 				member.yaw = fake.getYRot();
 				member.pitch = fake.getXRot();
+				if (!isLoaded(level, fake.getX(), fake.getZ())) {
+					removeFakeMemberEntity(member);
+				} else if (EchoEntityState.canAttackFake(fake) != settings.attackFakePlayers) {
+					applyFakeSettings(member, fake);
+				}
 			}
 		}
 		if (changed) {
@@ -1810,35 +1928,37 @@ public final class EchoManager {
 		}
 	}
 
-	private Mannequin respawnFakeMember(GroupMember member, ServerLevel level) {
-		Mannequin fake = EntityType.MANNEQUIN.create(level, EntitySpawnReason.COMMAND);
-		if (fake == null) {
-			return null;
-		}
-		double y = member.anchorYSet ? member.anchorY
-				: level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
-						(int) Math.floor(member.anchorX), (int) Math.floor(member.anchorZ)) + 1.0;
-		fake.addTag(FAKE_PLAYER_TAG);
+	private void applyFakeSettings(GroupMember member, Mannequin fake) {
 		setTag(fake, FAKE_ATTACKABLE_TAG, settings.attackFakePlayers);
 		fake.setInvulnerable(!settings.attackFakePlayers);
-		fake.setNoGravity(false);
-		fake.setSilent(true);
-		fake.setPos(member.anchorX, y, member.anchorZ);
-		fake.setYRot(member.yaw);
-		fake.setXRot(member.pitch);
 		fake.setCustomName(Component.literal(member.name).withStyle(style -> style
 				.withInsertion(EchoEntityState.fakeMarker(settings.attackFakePlayers))));
-		fake.setCustomNameVisible(true);
-		((MannequinAccessor) fake).farlandsEchoes$setProfile(resolveProfile(member.name, null));
-		((MannequinAccessor) fake).farlandsEchoes$setHideDescription(true);
-		if (!level.addFreshEntity(fake)) {
-			return null;
+	}
+
+	private boolean spawnFakeMember(GroupMember member, ServerLevel level) {
+		Mannequin fake = EntityType.MANNEQUIN.create(level, EntitySpawnReason.COMMAND);
+		if (fake == null) {
+			return false;
 		}
-		member.entityUuid = fake.getUUID().toString();
-		member.dimension = level.dimension().identifier().toString();
-		member.anchorY = y;
-		member.anchorYSet = true;
-		return fake;
+		if (!member.anchorYSet) {
+			member.anchorY = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
+					(int) Math.floor(member.anchorX), (int) Math.floor(member.anchorZ)) + 1.0;
+			member.anchorYSet = true;
+		}
+		fake.addTag(FAKE_PLAYER_TAG);
+		applyFakeSettings(member, fake);
+		fake.setSilent(true);
+		fake.setPos(member.anchorX, member.anchorY, member.anchorZ);
+		fake.setYRot(member.yaw);
+		fake.setXRot(member.pitch);
+		fake.setCustomNameVisible(true);
+		((MannequinAccessor) fake).farlandsEchoes$setHideDescription(true);
+		showProfile(fake, member.name, profile -> { });
+		if (!addOwnEntity(level, fake)) {
+			return false;
+		}
+		member.entity = fake;
+		return true;
 	}
 
 	private ServerLevel level(String dimension) {
@@ -1890,6 +2010,7 @@ public final class EchoManager {
 		final List<RecordingTrack> tracks;
 		final String groupId;
 		boolean paused;
+		int recordedTicks;
 
 		RecordingSession(ServerPlayer controller, List<RecordingTrack> tracks, String groupId) {
 			this.controllerUuid = controller.getUUID();
@@ -1932,6 +2053,12 @@ public final class EchoManager {
 		String pendingSwingHand;
 		int swingCooldown;
 		int recordedDeathTicks;
+		boolean toldAboutDimension;
+		GroupMember member;
+
+		boolean isIn(Level level) {
+			return level.dimension().identifier().toString().equals(dimension);
+		}
 
 		static RecordingTrack real(ServerPlayer player, MaskProfile mask) {
 			RecordingTrack track = new RecordingTrack();
@@ -1952,6 +2079,7 @@ public final class EchoManager {
 			track.profileName = member.name;
 			track.dimension = entity.level().dimension().identifier().toString();
 			track.fake = true;
+			track.member = member;
 			track.mainArm = entity.getMainArm();
 			track.wasSwinging = entity.swinging;
 			return track;
@@ -1968,7 +2096,6 @@ public final class EchoManager {
 		String recordingId;
 		String sourceUuid;
 		List<String> recordingParticipants = new ArrayList<>();
-		String entityUuid;
 		String dimension;
 		String sourceName;
 		String mainArm;
@@ -1978,15 +2105,19 @@ public final class EchoManager {
 		EchoSettings settings;
 		Boolean enabled;
 
+		/** What each touched block looked like before the recording, by {@link #blockKey}. */
+		Map<String, JsonElement> blockOrigins;
+		Map<String, String> blockEntityOrigins;
+		/** The recorded player's profile including the skin, so it does not depend on Mojang after a restart. */
+		JsonElement profile;
+
+		transient Mannequin entity;
+		/** Whether the recording is on disk. Only then is the echo listed in echoes.json. */
+		transient volatile boolean stored;
 		transient int frameIndex;
 		transient boolean needsReset;
-		transient Map<String, JsonElement> originalBlocks = new LinkedHashMap<>();
-		transient Map<String, JsonElement> recordedFinalBlocks = new LinkedHashMap<>();
-		transient Map<String, JsonElement> expectedBlocks = new HashMap<>();
-		transient Map<String, String> originalBlockEntities = new HashMap<>();
-		transient Map<String, String> recordedFinalBlockEntities = new HashMap<>();
-		transient Map<String, String> expectedBlockEntities = new HashMap<>();
-		transient Set<UUID> spawnedProjectiles = new HashSet<>();
+		transient Set<String> changedBlocks = new LinkedHashSet<>();
+		transient Set<Entity> spawnedProjectiles = new HashSet<>();
 		transient Set<String> externallyTouchedBlocks = new HashSet<>();
 		transient BlockPos lastBreakPos;
 		transient int swingSequence;
@@ -1997,46 +2128,30 @@ public final class EchoManager {
 			return enabled == null || enabled;
 		}
 
+		boolean hasFrames() {
+			return frames != null && !frames.isEmpty();
+		}
+
+		void rememberProfile(GameProfile resolved) {
+			profile = ResolvableProfile.CODEC.encodeStart(JsonOps.INSTANCE, ResolvableProfile.createResolved(resolved))
+					.result().orElse(null);
+		}
+
+		ResolvableProfile knownProfile() {
+			return profile == null ? null : ResolvableProfile.CODEC.parse(JsonOps.INSTANCE, profile).result().orElse(null);
+		}
+
 		void initializeRuntime() {
 			frameIndex = 0;
 			needsReset = true;
-			originalBlocks = new LinkedHashMap<>();
-			recordedFinalBlocks = new LinkedHashMap<>();
-			expectedBlocks = new HashMap<>();
-			originalBlockEntities = new HashMap<>();
-			recordedFinalBlockEntities = new HashMap<>();
-			expectedBlockEntities = new HashMap<>();
+			// The world still shows the end of the recording, so every touched block has to go back first.
+			changedBlocks = new LinkedHashSet<>(blockOrigins.keySet());
 			spawnedProjectiles = new HashSet<>();
 			externallyTouchedBlocks = new HashSet<>();
 			lastBreakPos = null;
 			swingSequence = 0;
 			swingTicks = 0;
 			swingOffHand = false;
-			if (frames == null) {
-				frames = new ArrayList<>();
-			}
-			for (EchoFrame frame : frames) {
-				if (frame.actions == null) {
-					frame.actions = new ArrayList<>();
-				}
-				for (EchoAction action : frame.actions) {
-					if (EchoAction.BLOCK_CHANGE.equals(action.type)) {
-						String key = blockKey(action.blockPos());
-						originalBlocks.putIfAbsent(key, action.beforeState);
-						recordedFinalBlocks.put(key, action.afterState);
-						if (action.beforeBlockEntity != null) {
-							originalBlockEntities.putIfAbsent(key, action.beforeBlockEntity);
-						}
-						if (action.afterBlockEntity == null) {
-							recordedFinalBlockEntities.remove(key);
-						} else {
-							recordedFinalBlockEntities.put(key, action.afterBlockEntity);
-						}
-					}
-				}
-			}
-			expectedBlocks.putAll(recordedFinalBlocks);
-			expectedBlockEntities.putAll(recordedFinalBlockEntities);
 		}
 	}
 
@@ -2063,7 +2178,6 @@ public final class EchoManager {
 		String uuid;
 		String name;
 		boolean fake;
-		String entityUuid;
 		String dimension;
 		boolean anchorSet;
 		double anchorX;
@@ -2073,6 +2187,8 @@ public final class EchoManager {
 		float yaw;
 		float pitch;
 
+		transient Mannequin entity;
+
 		static GroupMember real(ServerPlayer player) {
 			GroupMember member = new GroupMember();
 			member.uuid = player.getUUID().toString();
@@ -2080,20 +2196,19 @@ public final class EchoManager {
 			return member;
 		}
 
-		static GroupMember fake(String name, Mannequin entity) {
+		static GroupMember fake(String name, ServerPlayer at) {
 			GroupMember member = new GroupMember();
 			member.uuid = UUID.randomUUID().toString();
 			member.name = name;
 			member.fake = true;
-			member.entityUuid = entity.getUUID().toString();
-			member.dimension = entity.level().dimension().identifier().toString();
+			member.dimension = at.level().dimension().identifier().toString();
 			member.anchorSet = true;
-			member.anchorX = entity.getX();
-			member.anchorY = entity.getY();
-			member.anchorZ = entity.getZ();
+			member.anchorX = at.getX();
+			member.anchorY = at.getY();
+			member.anchorZ = at.getZ();
 			member.anchorYSet = true;
-			member.yaw = entity.getYRot();
-			member.pitch = entity.getXRot();
+			member.yaw = at.getYRot();
+			member.pitch = at.getXRot();
 			return member;
 		}
 
@@ -2113,7 +2228,7 @@ public final class EchoManager {
 	}
 
 	private static final class SaveData {
-		int format = 3;
+		int format = 4;
 		EchoSettings settings;
 		List<SavedEcho> echoes;
 		List<EchoGroup> groups;
@@ -2124,7 +2239,7 @@ public final class EchoManager {
 
 		SaveData(EchoManager manager) {
 			settings = manager.settings;
-			echoes = manager.echoes;
+			echoes = manager.echoes.stream().filter(echo -> echo.stored).toList();
 			groups = manager.groups;
 			masks = manager.masks;
 		}

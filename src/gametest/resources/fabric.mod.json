@@ -1,0 +1,19 @@
+{
+	"schemaVersion": 1,
+	"id": "farlands_echoes_test",
+	"version": "1.0.0",
+	"name": "Echoes tests",
+	"environment": "*",
+	"entrypoints": {
+		"fabric-gametest": [
+			"com.farlandsechoes.test.EchoGroupTests",
+			"com.farlandsechoes.test.EchoPlaybackTests",
+			"com.farlandsechoes.test.EchoRestartTests",
+			"com.farlandsechoes.test.EchoBenchmarks"
+		]
+	},
+	"depends": {
+		"farlands_echoes": "*",
+		"fabric-api": "*"
+	}
+}

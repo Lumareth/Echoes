@@ -85,7 +85,10 @@ public final class FarlandsEchoes implements ModInitializer {
 				withManager(manager -> manager.markBlockBroken(serverPlayer, pos, state, blockEntity));
 			}
 		});
-		ServerEntityEvents.ENTITY_LOAD.register((entity, level) -> withManager(manager -> manager.markProjectile(entity)));
+		ServerEntityEvents.ENTITY_LOAD.register((entity, level) -> withManager(manager -> {
+			manager.entityLoaded(entity);
+			manager.markProjectile(entity);
+		}));
 		LOGGER.info("Farlands Echoes initialized");
 	}
 

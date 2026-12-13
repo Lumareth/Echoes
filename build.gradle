@@ -22,6 +22,35 @@ loom {
 	}
 }
 
+// Server-side tests in src/gametest. Run them with "gradlew runGameTest",
+// or the benchmarks with "gradlew runGameTest -Pbench".
+fabricApi {
+	configureTests {
+		createSourceSet = true
+		modId = "farlands_echoes_test"
+		enableGameTests = true
+		enableClientGameTests = false
+		eula = false
+	}
+}
+
+def gameTestRunDir = layout.buildDirectory.dir("run/gameTest")
+tasks.register("cleanGameTestRun", Delete) {
+	delete gameTestRunDir
+}
+
+tasks.named("runGameTest") {
+	// Leftover echoes from an earlier run would change the results.
+	dependsOn "cleanGameTestRun"
+	maxHeapSize = (project.findProperty("heap") ?: "2G")
+	if (project.hasProperty("bench")) {
+		systemProperty "echoes.bench", "true"
+		systemProperty "fabric-api.gametest.filter", "farlands_echoes_test:echo_benchmarks_" + (project.property("bench") ?: "*")
+	} else if (project.hasProperty("only")) {
+		systemProperty "fabric-api.gametest.filter", "farlands_echoes_test:" + project.property("only")
+	}
+}
+
 dependencies {
 	// To change the versions see the gradle.properties file
 	minecraft "com.mojang:minecraft:${project.minecraft_version}"

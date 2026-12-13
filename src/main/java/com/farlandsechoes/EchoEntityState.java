@@ -33,17 +33,27 @@ public final class EchoEntityState {
 		return PREFIX + "mount";
 	}
 
+	// Vanilla passes a null entity to the collision checks when it only asks whether
+	// anything could be in the way, for example before spawning a mob. Null is
+	// therefore a valid argument here and simply is not one of ours.
+
 	public static boolean isEcho(Entity entity) {
-		return entity.getTags().contains(EchoManager.ECHO_TAG) || marker(entity).startsWith(PREFIX + "echo:");
+		return entity != null && (entity.getTags().contains(EchoManager.ECHO_TAG) || marker(entity).startsWith(PREFIX + "echo:"));
 	}
 
 	public static boolean isFake(Entity entity) {
-		return entity.getTags().contains(EchoManager.FAKE_PLAYER_TAG) || marker(entity).startsWith(PREFIX + "fake");
+		return entity != null && (entity.getTags().contains(EchoManager.FAKE_PLAYER_TAG)
+				|| marker(entity).startsWith(PREFIX + "fake"));
 	}
 
 	public static boolean isMount(Entity entity) {
-		return entity.getTags().contains(EchoManager.ECHO_MOUNT_TAG)
-				|| marker(entity).startsWith(PREFIX + "mount");
+		return entity != null && (entity.getTags().contains(EchoManager.ECHO_MOUNT_TAG)
+				|| marker(entity).startsWith(PREFIX + "mount"));
+	}
+
+	/** Entities the mod creates itself. They are rebuilt from the saved recordings and never saved with the world. */
+	public static boolean isManaged(Entity entity) {
+		return isEcho(entity) || isFake(entity) || isMount(entity) || isGhostProjectile(entity);
 	}
 
 	public static boolean isProtected(Entity entity) {
@@ -80,8 +90,8 @@ public final class EchoEntityState {
 	}
 
 	public static boolean isGhostProjectile(Entity entity) {
-		return entity.getTags().contains(EchoManager.ECHO_PROJECTILE_TAG)
-				|| marker(entity).equals(projectileMarker());
+		return entity != null && (entity.getTags().contains(EchoManager.ECHO_PROJECTILE_TAG)
+				|| marker(entity).equals(projectileMarker()));
 	}
 
 	public static boolean swingsOffHand(Entity entity) {

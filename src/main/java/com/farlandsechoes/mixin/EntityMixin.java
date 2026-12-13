@@ -72,6 +72,13 @@ public abstract class EntityMixin {
 		}
 	}
 
+	@Inject(method = "shouldBeSaved", at = @At("HEAD"), cancellable = true)
+	private void farlandsEchoes$keepOutOfTheWorldSave(CallbackInfoReturnable<Boolean> callback) {
+		if (EchoEntityState.isManaged((Entity) (Object) this)) {
+			callback.setReturnValue(false);
+		}
+	}
+
 	private static boolean blocksCollision(Entity entity) {
 		return EchoEntityState.isMount(entity)
 				|| (EchoEntityState.isEcho(entity) && !EchoEntityState.hasCollision(entity));

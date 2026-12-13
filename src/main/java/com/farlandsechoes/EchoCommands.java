@@ -35,6 +35,7 @@ public final class EchoCommands {
 		dispatcher.register(Commands.literal("echo")
 				.then(Commands.literal("record").executes(context -> runPlayer(context, EchoManager.get()::beginRecording)))
 				.then(Commands.literal("pause").executes(context -> runPlayer(context, EchoManager.get()::pauseRecording)))
+				.then(Commands.literal("resume").executes(context -> runPlayer(context, EchoManager.get()::resumeRecording)))
 				.then(Commands.literal("stop").executes(context -> runPlayer(context, EchoManager.get()::finishRecording)))
 				.then(Commands.literal("list").executes(EchoCommands::list))
 				.then(Commands.literal("rename")
@@ -44,17 +45,17 @@ public final class EchoCommands {
 										.executes(context -> send(context, EchoManager.get().renameEcho(
 												StringArgumentType.getString(context, "echo"),
 												StringArgumentType.getString(context, "new_name")))))))
-				.then(Commands.literal("delete")
+				.then(Commands.literal("delete").requires(EchoCommands::isAdmin)
 						.then(Commands.literal("all").executes(context -> send(context, EchoManager.get().deleteAllEchoes())))
 						.then(echoArgument(null).executes(context -> send(context, EchoManager.get().deleteEcho(
 								StringArgumentType.getString(context, "echo"))))))
-				.then(Commands.literal("disable")
+				.then(Commands.literal("disable").requires(EchoCommands::isAdmin)
 						.then(echoArgument(true).executes(context -> send(context, EchoManager.get().setEchoEnabled(
 								StringArgumentType.getString(context, "echo"), false)))))
-				.then(Commands.literal("enable")
+				.then(Commands.literal("enable").requires(EchoCommands::isAdmin)
 						.then(echoArgument(false).executes(context -> send(context, EchoManager.get().setEchoEnabled(
 								StringArgumentType.getString(context, "echo"), true)))))
-				.then(Commands.literal("sync")
+				.then(Commands.literal("sync").requires(EchoCommands::isAdmin)
 						.then(Commands.literal("all").executes(context -> send(context, EchoManager.get().syncAllEchoes())))
 						.then(echoArgument(null).executes(context -> send(context, EchoManager.get().syncEcho(
 								StringArgumentType.getString(context, "echo"))))))
@@ -100,7 +101,7 @@ public final class EchoCommands {
 	}
 
 	private static com.mojang.brigadier.builder.LiteralArgumentBuilder<CommandSourceStack> settingsCommands() {
-		return Commands.literal("settings")
+		return Commands.literal("settings").requires(EchoCommands::isAdmin)
 				.executes(EchoCommands::showSettings)
 				.then(Commands.argument("setting", StringArgumentType.word())
 						.suggests(EchoCommands::suggestSettings)
@@ -278,6 +279,13 @@ public final class EchoCommands {
 		} catch (CommandSyntaxException ignored) {
 			return List.of();
 		}
+	}
+
+	/** Commands that affect everybody's echoes are for operators, the console, and whoever hosts a singleplayer world. */
+	private static boolean isAdmin(CommandSourceStack source) {
+		return Commands.LEVEL_GAMEMASTERS.check(source.permissions())
+				|| (source.getEntity() instanceof ServerPlayer player
+						&& source.getServer().isSingleplayerOwner(player.nameAndId()));
 	}
 
 	private static boolean hasGroup(CommandSourceStack source) {
