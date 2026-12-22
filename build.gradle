@@ -1,5 +1,5 @@
 plugins {
-	id 'net.fabricmc.fabric-loom-remap' version "${loom_version}"
+	id 'net.fabricmc.fabric-loom' version "${loom_version}"
 	id 'maven-publish'
 }
 
@@ -11,6 +11,25 @@ repositories {
 	// for more information about repositories.
 }
 
+// Each jar covers the versions in "range", which compile to the same code. Build them with
+// "gradlew build -Pmc=26.1" and so on. Any version in the table builds and tests on its own.
+// "compat" names the folder in versions/ with the code that differs between Minecraft versions.
+def targets = [
+	"26.1":   [compat: "26.1", range: ">=26.1 <=26.1.2", jar: "26.1-26.1.2", fabricApi: "0.145.1+26.1"],
+	"26.1.1": [compat: "26.1", range: ">=26.1 <=26.1.2", jar: "26.1-26.1.2", fabricApi: "0.145.4+26.1.1"],
+	"26.1.2": [compat: "26.1", range: ">=26.1 <=26.1.2", jar: "26.1-26.1.2", fabricApi: "0.155.5+26.1.2"],
+	"26.2":   [compat: "26.2", range: "26.2",            jar: "26.2",        fabricApi: "0.161.2+26.2"],
+	"26.3":   [compat: "26.3", range: "26.3",            jar: "26.3",        fabricApi: "0.170.0+26.3"],
+	"26.4":   [compat: "26.4", range: ">=26.4 <=26.4.1", jar: "26.4-26.4.1", fabricApi: "0.169.4+26.4"],
+	"26.4.1": [compat: "26.4", range: ">=26.4 <=26.4.1", jar: "26.4-26.4.1", fabricApi: "0.170.1+26.4.1"],
+]
+def minecraftVersion = providers.gradleProperty("mc").getOrElse(targets.keySet().last())
+def target = targets[minecraftVersion]
+if (target == null) {
+	throw new GradleException("Unknown Minecraft version ${minecraftVersion}. Pick one of ${targets.keySet()}")
+}
+
+
 loom {
 	splitEnvironmentSourceSets()
 
@@ -20,6 +39,11 @@ loom {
 			sourceSet sourceSets.client
 		}
 	}
+}
+
+sourceSets {
+	main.java.srcDir "versions/${target.compat}/java"
+	client.java.srcDir "versions/${target.compat}/client/java"
 }
 
 // Server-side tests in src/gametest. Run them with "gradlew runGameTest",
@@ -53,25 +77,26 @@ tasks.named("runGameTest") {
 
 dependencies {
 	// To change the versions see the gradle.properties file
-	minecraft "com.mojang:minecraft:${project.minecraft_version}"
-	mappings loom.officialMojangMappings()
-	modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+	minecraft "com.mojang:minecraft:${minecraftVersion}"
+	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
 
 	// Fabric API. This is technically optional, but you probably want it anyway.
-	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+	implementation "net.fabricmc.fabric-api:fabric-api:${target.fabricApi}"
 }
 
 processResources {
 	def version = project.version
+	def minecraftRange = target.range
 	inputs.property "version", version
+	inputs.property "minecraftRange", minecraftRange
 
 	filesMatching("fabric.mod.json") {
-		expand "version": version
+		expand "version": version, "minecraft": minecraftRange
 	}
 }
 
 tasks.withType(JavaCompile).configureEach {
-	it.options.release = 21
+	it.options.release = 25
 }
 
 java {
@@ -80,8 +105,8 @@ java {
 	// If you remove this line, sources will not be generated.
 	withSourcesJar()
 
-	sourceCompatibility = JavaVersion.VERSION_21
-	targetCompatibility = JavaVersion.VERSION_21
+	sourceCompatibility = JavaVersion.VERSION_25
+	targetCompatibility = JavaVersion.VERSION_25
 }
 
 jar {
@@ -95,8 +120,8 @@ jar {
 
 // Keep the public release filename stable while retaining the actual mod
 // version in fabric.mod.json and Gradle metadata.
-tasks.named("remapJar") {
-	archiveFileName = "Echoes-1.21.11.jar"
+tasks.named("jar") {
+	archiveFileName = "Echoes-${target.jar}.jar"
 }
 
 // configure the maven publication

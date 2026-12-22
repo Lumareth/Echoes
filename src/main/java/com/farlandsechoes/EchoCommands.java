@@ -1,5 +1,6 @@
 package com.farlandsechoes;
 
+import com.farlandsechoes.compat.CommandCompat;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.context.CommandContext;
@@ -10,9 +11,11 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
-import net.minecraft.commands.SharedSuggestionProvider;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.permissions.Permissions;
+import net.minecraft.world.entity.Entity;
 
 public final class EchoCommands {
 	private static final List<String> SETTING_NAMES = List.of(
@@ -39,35 +42,35 @@ public final class EchoCommands {
 				.then(Commands.literal("stop").executes(context -> runPlayer(context, EchoManager.get()::finishRecording)))
 				.then(Commands.literal("list").executes(EchoCommands::list))
 				.then(Commands.literal("rename")
-						.then(Commands.argument("echo", StringArgumentType.string())
-								.suggests((context, builder) -> suggestEchoes(builder, null))
-								.then(Commands.argument("new_name", StringArgumentType.string())
+						.then(Commands.argument("echo", CommandCompat.string())
+								.suggests(CommandCompat.serverSuggestions((server, typing, context, builder) -> suggestEchoes(builder, null)))
+								.then(Commands.argument("new_name", CommandCompat.string())
 										.executes(context -> send(context, EchoManager.get().renameEcho(
-												StringArgumentType.getString(context, "echo"),
-												StringArgumentType.getString(context, "new_name")))))))
-				.then(Commands.literal("delete").requires(EchoCommands::isAdmin)
+												CommandCompat.getString(context, "echo"),
+												CommandCompat.getString(context, "new_name")))))))
+				.then(Commands.literal("delete").requires(CommandCompat.requires(EchoCommands::isAdmin))
 						.then(Commands.literal("all").executes(context -> send(context, EchoManager.get().deleteAllEchoes())))
 						.then(echoArgument(null).executes(context -> send(context, EchoManager.get().deleteEcho(
-								StringArgumentType.getString(context, "echo"))))))
-				.then(Commands.literal("disable").requires(EchoCommands::isAdmin)
+								CommandCompat.getString(context, "echo"))))))
+				.then(Commands.literal("disable").requires(CommandCompat.requires(EchoCommands::isAdmin))
 						.then(echoArgument(true).executes(context -> send(context, EchoManager.get().setEchoEnabled(
-								StringArgumentType.getString(context, "echo"), false)))))
-				.then(Commands.literal("enable").requires(EchoCommands::isAdmin)
+								CommandCompat.getString(context, "echo"), false)))))
+				.then(Commands.literal("enable").requires(CommandCompat.requires(EchoCommands::isAdmin))
 						.then(echoArgument(false).executes(context -> send(context, EchoManager.get().setEchoEnabled(
-								StringArgumentType.getString(context, "echo"), true)))))
-				.then(Commands.literal("sync").requires(EchoCommands::isAdmin)
+								CommandCompat.getString(context, "echo"), true)))))
+				.then(Commands.literal("sync").requires(CommandCompat.requires(EchoCommands::isAdmin))
 						.then(Commands.literal("all").executes(context -> send(context, EchoManager.get().syncAllEchoes())))
 						.then(echoArgument(null).executes(context -> send(context, EchoManager.get().syncEcho(
-								StringArgumentType.getString(context, "echo"))))))
+								CommandCompat.getString(context, "echo"))))))
 				.then(Commands.literal("teleport")
 						.then(echoArgument(null).executes(context -> runPlayer(context, player ->
-								EchoManager.get().teleportToEcho(player, StringArgumentType.getString(context, "echo"))))))
+								EchoManager.get().teleportToEcho(player, CommandCompat.getString(context, "echo"))))))
 				.then(Commands.literal("mask")
 						.then(Commands.literal("clear").executes(context -> runPlayer(context, EchoManager.get()::clearMask)))
-						.then(Commands.argument("player", StringArgumentType.word())
-								.suggests(EchoCommands::suggestOnlinePlayers)
+						.then(Commands.argument("player", CommandCompat.word())
+								.suggests(CommandCompat.serverSuggestions(EchoCommands::suggestOnlinePlayers))
 								.executes(context -> runPlayer(context, player -> EchoManager.get().setMask(
-										player, StringArgumentType.getString(context, "player"))))))
+										player, CommandCompat.getString(context, "player"))))))
 				.then(Commands.literal("accept").executes(context -> runPlayer(context, EchoManager.get()::acceptInvite)))
 				.then(Commands.literal("refuse").executes(context -> runPlayer(context, EchoManager.get()::refuseInvite)))
 				.then(groupCommands())
@@ -76,37 +79,37 @@ public final class EchoCommands {
 
 	private static com.mojang.brigadier.builder.LiteralArgumentBuilder<CommandSourceStack> groupCommands() {
 		return Commands.literal("group")
-				.then(Commands.literal("create").requires(EchoCommands::hasNoGroup)
+				.then(Commands.literal("create").requires(CommandCompat.requires(EchoCommands::hasNoGroup))
 						.executes(context -> runPlayer(context, EchoManager.get()::createGroup)))
-				.then(Commands.literal("leave").requires(EchoCommands::hasGroup)
+				.then(Commands.literal("leave").requires(CommandCompat.requires(EchoCommands::hasGroup))
 						.executes(context -> runPlayer(context, EchoManager.get()::leaveGroup)))
-				.then(Commands.literal("disband").requires(EchoCommands::hasGroup)
+				.then(Commands.literal("disband").requires(CommandCompat.requires(EchoCommands::hasGroup))
 						.executes(context -> runPlayer(context, EchoManager.get()::disbandGroup)))
-				.then(Commands.literal("list").requires(EchoCommands::hasGroup).executes(context -> {
+				.then(Commands.literal("list").requires(CommandCompat.requires(EchoCommands::hasGroup)).executes(context -> {
 					ServerPlayer player = context.getSource().getPlayerOrException();
 					context.getSource().sendSuccess(() -> EchoManager.get().groupList(player), false);
 					return 1;
 				}))
-				.then(Commands.literal("invite").requires(EchoCommands::hasGroup)
-						.then(Commands.argument("player", StringArgumentType.word())
-								.suggests(EchoCommands::suggestOnlinePlayers)
+				.then(Commands.literal("invite").requires(CommandCompat.requires(EchoCommands::hasGroup))
+						.then(Commands.argument("player", CommandCompat.word())
+								.suggests(CommandCompat.serverSuggestions(EchoCommands::suggestOnlinePlayers))
 								.executes(context -> runPlayer(context, player -> EchoManager.get().inviteToGroup(
-										player, StringArgumentType.getString(context, "player"))))))
-				.then(Commands.literal("kick").requires(EchoCommands::hasGroup)
-						.then(Commands.argument("player", StringArgumentType.string())
-								.suggests((context, builder) -> SharedSuggestionProvider.suggest(
-										groupMemberNames(context), builder))
+										player, CommandCompat.getString(context, "player"))))))
+				.then(Commands.literal("kick").requires(CommandCompat.requires(EchoCommands::hasGroup))
+						.then(Commands.argument("player", CommandCompat.string())
+								.suggests(CommandCompat.serverSuggestions((server, typing, context, builder) -> suggest(
+										groupMemberNames(typing), builder)))
 								.executes(context -> runPlayer(context, player -> EchoManager.get().kickGroupMember(
-										player, StringArgumentType.getString(context, "player"))))));
+										player, CommandCompat.getString(context, "player"))))));
 	}
 
 	private static com.mojang.brigadier.builder.LiteralArgumentBuilder<CommandSourceStack> settingsCommands() {
-		return Commands.literal("settings").requires(EchoCommands::isAdmin)
+		return Commands.literal("settings").requires(CommandCompat.requires(EchoCommands::isAdmin))
 				.executes(EchoCommands::showSettings)
-				.then(Commands.argument("setting", StringArgumentType.word())
-						.suggests(EchoCommands::suggestSettings)
-						.then(Commands.argument("value", StringArgumentType.word())
-								.suggests(EchoCommands::suggestSettingValues)
+				.then(Commands.argument("setting", CommandCompat.word())
+						.suggests(CommandCompat.serverSuggestions((server, typing, context, builder) -> suggestSettings(builder)))
+						.then(Commands.argument("value", CommandCompat.word())
+								.suggests(CommandCompat.serverSuggestions((server, typing, context, builder) -> suggestSettingValues(context, builder)))
 								.executes(EchoCommands::changeSetting)));
 	}
 
@@ -129,13 +132,13 @@ public final class EchoCommands {
 	}
 
 	private static int changeSetting(CommandContext<CommandSourceStack> context) {
-		String requested = StringArgumentType.getString(context, "setting");
+		String requested = CommandCompat.getString(context, "setting");
 		String name = exactSettingName(requested);
 		if (name == null) {
 			context.getSource().sendFailure(Component.literal("Unknown setting: " + requested));
 			return 0;
 		}
-		String value = StringArgumentType.getString(context, "value");
+		String value = CommandCompat.getString(context, "value");
 		EchoSettings settings = EchoManager.get().settings();
 		try {
 			switch (name) {
@@ -161,8 +164,7 @@ public final class EchoCommands {
 		return 1;
 	}
 
-	private static CompletableFuture<Suggestions> suggestSettings(
-			CommandContext<CommandSourceStack> context, SuggestionsBuilder builder) {
+	private static CompletableFuture<Suggestions> suggestSettings(SuggestionsBuilder builder) {
 		String query = normalize(builder.getRemaining());
 		for (String name : SETTING_NAMES) {
 			if (query.isEmpty() || fuzzyMatch(normalize(name), query)) {
@@ -173,8 +175,8 @@ public final class EchoCommands {
 	}
 
 	private static CompletableFuture<Suggestions> suggestSettingValues(
-			CommandContext<CommandSourceStack> context, SuggestionsBuilder builder) {
-		String name = exactSettingName(StringArgumentType.getString(context, "setting"));
+			CommandContext<?> context, SuggestionsBuilder builder) {
+		String name = exactSettingName(CommandCompat.getString(context, "setting"));
 		if (name != null && !name.startsWith("Maximum")) {
 			builder.suggest("true");
 			builder.suggest("false");
@@ -251,39 +253,37 @@ public final class EchoCommands {
 
 	private static com.mojang.brigadier.builder.RequiredArgumentBuilder<CommandSourceStack, String> echoArgument(
 			Boolean enabled) {
-		return Commands.argument("echo", StringArgumentType.string())
-				.suggests((context, builder) -> suggestEchoes(builder, enabled));
+		return Commands.argument("echo", CommandCompat.string())
+				.suggests(CommandCompat.serverSuggestions((server, typing, context, builder) -> suggestEchoes(builder, enabled)));
 	}
 
 	private static CompletableFuture<Suggestions> suggestEchoes(SuggestionsBuilder builder, Boolean enabled) {
-		return SharedSuggestionProvider.suggest(EchoManager.get().echoNames(enabled).stream()
+		return suggest(EchoManager.get().echoNames(enabled).stream()
 				.map(StringArgumentType::escapeIfRequired), builder);
 	}
 
 	private static CompletableFuture<Suggestions> suggestOnlinePlayers(
-			CommandContext<CommandSourceStack> context, SuggestionsBuilder builder) {
-		java.util.UUID sourceUuid = context.getSource().getEntity() instanceof ServerPlayer player
-				? player.getUUID() : null;
-		List<String> names = context.getSource().getServer().getPlayerList().getPlayers().stream()
+			MinecraftServer server, Entity typing, CommandContext<?> context, SuggestionsBuilder builder) {
+		java.util.UUID sourceUuid = typing instanceof ServerPlayer player ? player.getUUID() : null;
+		List<String> names = server.getPlayerList().getPlayers().stream()
 				.filter(player -> sourceUuid == null || !player.getUUID().equals(sourceUuid))
 				.map(ServerPlayer::getScoreboardName)
 				.toList();
-		return SharedSuggestionProvider.suggest(names, builder);
+		return suggest(names, builder);
 	}
 
-	private static List<String> groupMemberNames(CommandContext<CommandSourceStack> context) {
-		try {
-			return EchoManager.get().groupMemberNames(context.getSource().getPlayerOrException()).stream()
-					.map(StringArgumentType::escapeIfRequired)
-					.toList();
-		} catch (CommandSyntaxException ignored) {
+	private static List<String> groupMemberNames(Entity typing) {
+		if (!(typing instanceof ServerPlayer player)) {
 			return List.of();
 		}
+		return EchoManager.get().groupMemberNames(player).stream()
+				.map(StringArgumentType::escapeIfRequired)
+				.toList();
 	}
 
 	/** Commands that affect everybody's echoes are for operators, the console, and whoever hosts a singleplayer world. */
 	private static boolean isAdmin(CommandSourceStack source) {
-		return Commands.LEVEL_GAMEMASTERS.check(source.permissions())
+		return source.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER)
 				|| (source.getEntity() instanceof ServerPlayer player
 						&& source.getServer().isSingleplayerOwner(player.nameAndId()));
 	}
@@ -303,4 +303,18 @@ public final class EchoCommands {
 		EchoManager.OperationResult run(ServerPlayer player);
 	}
 
+	/** Offers the names that start with what was typed so far, ignoring case. */
+	private static CompletableFuture<Suggestions> suggest(Iterable<String> names, SuggestionsBuilder builder) {
+		String typed = builder.getRemainingLowerCase();
+		for (String name : names) {
+			if (name.toLowerCase(java.util.Locale.ROOT).startsWith(typed)) {
+				builder.suggest(name);
+			}
+		}
+		return builder.buildFuture();
+	}
+
+	private static CompletableFuture<Suggestions> suggest(java.util.stream.Stream<String> names, SuggestionsBuilder builder) {
+		return suggest(names::iterator, builder);
+	}
 }

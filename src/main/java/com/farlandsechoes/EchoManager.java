@@ -1,5 +1,6 @@
 package com.farlandsechoes;
 
+import com.farlandsechoes.compat.Compat;
 import com.farlandsechoes.mixin.MannequinAccessor;
 import com.google.gson.ExclusionStrategy;
 import com.google.gson.FieldAttributes;
@@ -842,7 +843,7 @@ public final class EchoManager {
 		}
 		collectBlockChanges(track, source.level());
 		boolean swingStarted = track.pendingSwing
-				|| (track.swingCooldown <= 0 && source.swinging && !track.wasSwinging);
+				|| (track.swingCooldown <= 0 && Compat.isSwinging(source) && !track.wasSwinging);
 		if (swingStarted) {
 			track.swingCooldown = 6;
 		}
@@ -872,7 +873,7 @@ public final class EchoManager {
 		if (track.swingCooldown > 0) {
 			track.swingCooldown--;
 		}
-		track.wasSwinging = source.swinging;
+		track.wasSwinging = Compat.isSwinging(source);
 	}
 
 	/**
@@ -939,7 +940,7 @@ public final class EchoManager {
 		int chunkX = SectionPos.blockToSectionCoord(x);
 		int chunkZ = SectionPos.blockToSectionCoord(z);
 		return level.getChunkSource().getChunkNow(chunkX, chunkZ) != null
-				&& level.areEntitiesLoaded(ChunkPos.asLong(chunkX, chunkZ));
+				&& level.areEntitiesLoaded(ChunkPos.pack(chunkX, chunkZ));
 	}
 
 	private static Mannequin liveEntity(SavedEcho saved) {
@@ -1093,7 +1094,7 @@ public final class EchoManager {
 			vehicle.setCustomName(Component.empty().withStyle(style -> style
 					.withInsertion(EchoEntityState.mountMarker())));
 			vehicle.setCustomNameVisible(false);
-			vehicle.setInvulnerable(true);
+			Compat.setInvulnerable(vehicle, true);
 			vehicle.setNoGravity(true);
 			vehicle.noPhysics = true;
 			vehicle.setSilent(true);
@@ -1183,7 +1184,7 @@ public final class EchoManager {
 		if (projectile instanceof net.minecraft.world.entity.projectile.arrow.AbstractArrow arrow) {
 			arrow.setNoPhysics(true);
 		}
-		projectile.setInvulnerable(true);
+		Compat.setInvulnerable(projectile, true);
 		projectile.addTag(ECHO_PROJECTILE_TAG);
 		projectile.setCustomName(Component.empty().withStyle(style -> style
 				.withInsertion(EchoEntityState.projectileMarker())));
@@ -1222,13 +1223,13 @@ public final class EchoManager {
 	}
 
 	private boolean spawnEcho(SavedEcho saved, ServerLevel level, EchoFrame frame) {
-		Mannequin entity = EntityType.MANNEQUIN.create(level, EntitySpawnReason.COMMAND);
+		Mannequin entity = Compat.MANNEQUIN.create(level, EntitySpawnReason.COMMAND);
 		if (entity == null) {
 			return false;
 		}
 		entity.addTag(ECHO_TAG);
 		entity.addTag("farlands_echoes.id." + saved.id);
-		entity.setInvulnerable(true);
+		Compat.setInvulnerable(entity, true);
 		entity.setNoGravity(true);
 		entity.setSilent(true);
 		try {
@@ -1930,13 +1931,13 @@ public final class EchoManager {
 
 	private void applyFakeSettings(GroupMember member, Mannequin fake) {
 		setTag(fake, FAKE_ATTACKABLE_TAG, settings.attackFakePlayers);
-		fake.setInvulnerable(!settings.attackFakePlayers);
+		Compat.setInvulnerable(fake, !settings.attackFakePlayers);
 		fake.setCustomName(Component.literal(member.name).withStyle(style -> style
 				.withInsertion(EchoEntityState.fakeMarker(settings.attackFakePlayers))));
 	}
 
 	private boolean spawnFakeMember(GroupMember member, ServerLevel level) {
-		Mannequin fake = EntityType.MANNEQUIN.create(level, EntitySpawnReason.COMMAND);
+		Mannequin fake = Compat.MANNEQUIN.create(level, EntitySpawnReason.COMMAND);
 		if (fake == null) {
 			return false;
 		}
@@ -2068,7 +2069,7 @@ public final class EchoManager {
 			track.dimension = player.level().dimension().identifier().toString();
 			track.mainArm = player.getMainArm();
 			track.resolvedProfile = mask == null ? player.getGameProfile() : null;
-			track.wasSwinging = player.swinging;
+			track.wasSwinging = Compat.isSwinging(player);
 			return track;
 		}
 
@@ -2081,7 +2082,7 @@ public final class EchoManager {
 			track.fake = true;
 			track.member = member;
 			track.mainArm = entity.getMainArm();
-			track.wasSwinging = entity.swinging;
+			track.wasSwinging = Compat.isSwinging(entity);
 			return track;
 		}
 	}

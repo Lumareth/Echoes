@@ -1,5 +1,6 @@
 package com.farlandsechoes.mixin;
 
+import com.farlandsechoes.compat.Compat;
 import com.farlandsechoes.EchoManager;
 import java.util.List;
 import net.minecraft.network.protocol.game.ServerboundSignUpdatePacket;
@@ -17,8 +18,8 @@ public abstract class ServerGamePacketListenerMixin {
 			ServerboundSignUpdatePacket packet, List<FilteredText> lines, CallbackInfo callback) {
 		EchoManager manager = EchoManager.current();
 		if (manager != null) {
-			manager.notePlayerBlockTouch(packet.getPos());
-			manager.watchBlockUpdate(((ServerGamePacketListenerImpl) (Object) this).player, packet.getPos());
+			manager.notePlayerBlockTouch(Compat.signPos(packet));
+			manager.watchBlockUpdate(((ServerGamePacketListenerImpl) (Object) this).player, Compat.signPos(packet));
 		}
 	}
 }

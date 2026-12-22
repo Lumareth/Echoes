@@ -25,7 +25,7 @@ public final class FarlandsEchoes implements ModInitializer {
 
 	@Override
 	public void onInitialize() {
-		PayloadTypeRegistry.playS2C().register(MaskSyncPayload.TYPE, MaskSyncPayload.CODEC);
+		PayloadTypeRegistry.clientboundPlay().register(MaskSyncPayload.TYPE, MaskSyncPayload.CODEC);
 		CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> EchoCommands.register(dispatcher));
 		ServerLifecycleEvents.SERVER_STARTED.register(EchoManager::start);
 		ServerLifecycleEvents.SERVER_STOPPING.register(EchoManager::stop);

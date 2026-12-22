@@ -1,12 +1,13 @@
 package com.farlandsechoes.client;
 
+import com.farlandsechoes.client.compat.ClientCompat;
 import com.farlandsechoes.FarlandsEchoes;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 
@@ -22,9 +23,9 @@ public final class FarlandsEchoesClient implements ClientModInitializer {
 				(payload, context) -> context.client().execute(() ->
 						ClientMaskedProfiles.update(context.client(), payload.playerUuid(), payload.profile())));
 		ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> ClientMaskedProfiles.clear());
-		KeyBindingHelper.registerKeyBinding(RECORD);
-		KeyBindingHelper.registerKeyBinding(STOP);
-		KeyBindingHelper.registerKeyBinding(PAUSE);
+		KeyMappingHelper.registerKeyMapping(RECORD);
+		KeyMappingHelper.registerKeyMapping(STOP);
+		KeyMappingHelper.registerKeyMapping(PAUSE);
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
 			ClientMaskedProfiles.applyAll(client);
 			runPressed(client, RECORD, "echo record");
@@ -39,7 +40,7 @@ public final class FarlandsEchoesClient implements ClientModInitializer {
 
 	private static void runPressed(Minecraft client, KeyMapping mapping, String command) {
 		while (mapping.consumeClick()) {
-			if (client.getConnection() != null && client.player != null && client.screen == null) {
+			if (client.getConnection() != null && client.player != null && !ClientCompat.isScreenOpen(client)) {
 				client.getConnection().sendCommand(command);
 			}
 		}

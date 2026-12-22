@@ -425,4 +425,37 @@ public class EchoGroupTests {
 				})
 				.thenSucceed();
 	}
+
+	private static java.util.List<String> tab(MockPlayer player, String command) {
+		return com.farlandsechoes.compat.CommandCompat.suggestionsFor(player, command).join().getList().stream()
+				.map(com.mojang.brigadier.suggestion.Suggestion::getText).toList();
+	}
+
+	@GameTest(maxTicks = 200)
+	public void tabCompletionWorks(GameTestHelper helper) {
+		Vec3 area = farArea(helper);
+		MockPlayer leader = MockPlayer.join(helper.getLevel(), name("Tab"), area).op();
+		MockPlayer member = MockPlayer.join(helper.getLevel(), name("Mate"), area);
+		helper.startSequence()
+				.thenExecute(() -> {
+					makeGroup(helper, leader, member);
+					leader.run("echo record");
+				})
+				.thenIdle(10)
+				.thenExecute(() -> {
+					checkContains(helper, leader.run("echo stop"), "Saved 2");
+					int id = echoId(helper, leader, leader.getScoreboardName());
+					check(helper, tab(leader, "echo settings Max").contains("MaximumEchoes"), "settings: " + tab(leader, "echo settings Max"));
+					check(helper, tab(leader, "echo group kick ").contains(member.getScoreboardName()), "kick: " + tab(leader, "echo group kick "));
+					check(helper, tab(leader, "echo teleport ").contains(Integer.toString(id)), "teleport: " + tab(leader, "echo teleport "));
+					check(helper, tab(leader, "echo delete ").contains(Integer.toString(id)), "delete: " + tab(leader, "echo delete "));
+					check(helper, tab(leader, "echo rename ").contains(Integer.toString(id)), "rename: " + tab(leader, "echo rename "));
+					leader.run("echo settings AllowDeletingAllEchoes true");
+					leader.run("echo delete all");
+					leader.run("echo group disband");
+					leader.leave();
+					member.leave();
+				})
+				.thenSucceed();
+	}
 }

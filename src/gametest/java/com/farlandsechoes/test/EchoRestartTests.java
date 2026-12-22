@@ -3,6 +3,7 @@ package com.farlandsechoes.test;
 import static com.farlandsechoes.test.EchoTestSupport.*;
 
 import com.farlandsechoes.EchoManager;
+import com.farlandsechoes.compat.Compat;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -142,7 +143,7 @@ public class EchoRestartTests {
 					EchoManager.stop(server);
 					toOldFormat(folder);
 					for (int i = 0; i < 5; i++) {
-						Entity copy = EntityType.MANNEQUIN.create(level, EntitySpawnReason.COMMAND);
+						Entity copy = Compat.MANNEQUIN.create(level, EntitySpawnReason.COMMAND);
 						copy.addTag("farlands_echoes.fake_player");
 						copy.setPos(area);
 						level.addFreshEntity(copy);

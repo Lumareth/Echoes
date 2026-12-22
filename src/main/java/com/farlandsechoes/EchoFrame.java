@@ -1,5 +1,6 @@
 package com.farlandsechoes;
 
+import com.farlandsechoes.compat.Compat;
 import com.farlandsechoes.mixin.EntityAccessor;
 import com.farlandsechoes.mixin.ServerPlayerGameModeAccessor;
 import com.google.gson.JsonElement;
@@ -134,7 +135,7 @@ final class EchoFrame {
 		frame.sprinting = source.isSprinting();
 		frame.swing = swingStarted;
 		frame.swingHand = recordedSwingHand != null ? recordedSwingHand
-				: source.swingingArm == null ? InteractionHand.MAIN_HAND.name() : source.swingingArm.name();
+				: Compat.swingingHand(source) == null ? InteractionHand.MAIN_HAND.name() : Compat.swingingHand(source).name();
 		frame.usingItem = source.isUsingItem();
 		frame.useHand = source.getUsedItemHand().name();
 		frame.fallFlying = source.isFallFlying();

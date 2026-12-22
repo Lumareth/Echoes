@@ -4,7 +4,9 @@ import static com.farlandsechoes.test.EchoTestSupport.*;
 
 import net.fabricmc.fabric.api.gametest.v1.GameTest;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.gametest.framework.GameTestHelper;
+import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
@@ -20,11 +22,19 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 public class EchoPlaybackTests {
+	/** Loads every class the mod hooks into, so a hook that no longer fits this Minecraft version fails here. */
+	@GameTest(maxTicks = 20)
+	public void everyHookApplies(GameTestHelper helper) {
+		org.spongepowered.asm.mixin.MixinEnvironment.getCurrentEnvironment().audit();
+		helper.succeed();
+	}
+
 	/** https://github.com/Lumareth/Echoes/issues/1: vanilla asks "can anything at all collide with you?" with a null entity. */
 	@GameTest(maxTicks = 20)
 	public void collisionCheckWithoutAnEntityDoesNotCrash(GameTestHelper helper) {
 		ServerLevel level = helper.getLevel();
-		for (EntityType<?> type : new EntityType<?>[] {EntityType.COW, EntityType.OAK_BOAT, EntityType.MINECART, EntityType.SHULKER}) {
+		for (String name : new String[] {"cow", "oak_boat", "minecart", "shulker"}) {
+			EntityType<?> type = BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.withDefaultNamespace(name));
 			Entity entity = type.create(level, EntitySpawnReason.COMMAND);
 			entity.setPos(Vec3.atBottomCenterOf(helper.absolutePos(new BlockPos(3, 2, 3))));
 			level.addFreshEntity(entity);
@@ -46,7 +56,7 @@ public class EchoPlaybackTests {
 					check(helper, loaded(level, area), "area not loaded");
 				})
 				.thenExecute(() -> {
-					level.setDayTime(18000);
+					level.getServer().getCommands().performPrefixedCommand(level.getServer().createCommandSourceStack(), "time set 18000");
 					level.getGameRules().set(GameRules.SPAWN_MOBS, true, level.getServer());
 				})
 				.thenIdle(3000)
@@ -79,7 +89,7 @@ public class EchoPlaybackTests {
 	}
 
 	private static ChestBoat boatWithDiamonds(ServerLevel level, Vec3 position) {
-		ChestBoat boat = (ChestBoat) EntityType.OAK_CHEST_BOAT.create(level, EntitySpawnReason.COMMAND);
+		ChestBoat boat = (ChestBoat) BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.withDefaultNamespace("oak_chest_boat")).create(level, EntitySpawnReason.COMMAND);
 		boat.setPos(position);
 		boat.setItem(0, new ItemStack(Items.DIAMOND, 64));
 		level.addFreshEntity(boat);

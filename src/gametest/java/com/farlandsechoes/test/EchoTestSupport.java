@@ -17,8 +17,10 @@ import net.minecraft.world.phys.Vec3;
 final class EchoTestSupport {
 	private static final AtomicInteger NEXT_AREA = new AtomicInteger();
 	private static final AtomicInteger NEXT_NAME = new AtomicInteger();
-	/** The test world is a superflat: grass at -61, feet at -60. */
-	static final int FLOOR = -61;
+	/** The top block of the test world's superflat ground, which moved between Minecraft versions. */
+	static int floor(ServerLevel level) {
+		return level.getChunkSource().getGenerator().getSpawnHeight(level) - 1;
+	}
 
 	private EchoTestSupport() {
 	}
@@ -26,7 +28,7 @@ final class EchoTestSupport {
 	/** A spot far from every other test, so nothing but this test's players keeps its chunks loaded. */
 	static Vec3 farArea(GameTestHelper helper) {
 		BlockPos origin = helper.absolutePos(BlockPos.ZERO);
-		return new Vec3((origin.getX() >> 4 << 4) + 8.5, FLOOR + 1, (origin.getZ() >> 4 << 4) + 4000 + NEXT_AREA.incrementAndGet() * 4000 + 8.5);
+		return new Vec3((origin.getX() >> 4 << 4) + 8.5, floor(helper.getLevel()) + 1, (origin.getZ() >> 4 << 4) + 4000 + NEXT_AREA.incrementAndGet() * 4000 + 8.5);
 	}
 
 	static String name(String prefix) {
@@ -60,7 +62,7 @@ final class EchoTestSupport {
 		List<Entity> found = new ArrayList<>();
 		for (ServerLevel level : server.getAllLevels()) {
 			for (Entity entity : level.getAllEntities()) {
-				if (entity.getTags().contains(tag)) {
+				if (entity.entityTags().contains(tag)) {
 					found.add(entity);
 				}
 			}

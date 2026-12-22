@@ -38,16 +38,16 @@ public final class EchoEntityState {
 	// therefore a valid argument here and simply is not one of ours.
 
 	public static boolean isEcho(Entity entity) {
-		return entity != null && (entity.getTags().contains(EchoManager.ECHO_TAG) || marker(entity).startsWith(PREFIX + "echo:"));
+		return entity != null && (entity.entityTags().contains(EchoManager.ECHO_TAG) || marker(entity).startsWith(PREFIX + "echo:"));
 	}
 
 	public static boolean isFake(Entity entity) {
-		return entity != null && (entity.getTags().contains(EchoManager.FAKE_PLAYER_TAG)
+		return entity != null && (entity.entityTags().contains(EchoManager.FAKE_PLAYER_TAG)
 				|| marker(entity).startsWith(PREFIX + "fake"));
 	}
 
 	public static boolean isMount(Entity entity) {
-		return entity != null && (entity.getTags().contains(EchoManager.ECHO_MOUNT_TAG)
+		return entity != null && (entity.entityTags().contains(EchoManager.ECHO_MOUNT_TAG)
 				|| marker(entity).startsWith(PREFIX + "mount"));
 	}
 
@@ -61,7 +61,7 @@ public final class EchoEntityState {
 	}
 
 	public static boolean canAttackFake(Entity entity) {
-		return isFake(entity) && (entity.getTags().contains(EchoManager.FAKE_ATTACKABLE_TAG)
+		return isFake(entity) && (entity.entityTags().contains(EchoManager.FAKE_ATTACKABLE_TAG)
 				|| marker(entity).equals(PREFIX + "fake:a1"));
 	}
 
@@ -69,7 +69,7 @@ public final class EchoEntityState {
 		if (!isEcho(entity)) {
 			return false;
 		}
-		return entity.getTags().contains(EchoManager.ECHO_HITBOX_TAG) || marker(entity).contains(":h1:");
+		return entity.entityTags().contains(EchoManager.ECHO_HITBOX_TAG) || marker(entity).contains(":h1:");
 	}
 
 	public static boolean hasCollision(Entity entity) {
@@ -77,7 +77,7 @@ public final class EchoEntityState {
 			return false;
 		}
 		String marker = marker(entity);
-		return entity.getTags().contains(EchoManager.ECHO_COLLISION_TAG)
+		return entity.entityTags().contains(EchoManager.ECHO_COLLISION_TAG)
 				|| marker.contains(":c1:") || marker.endsWith(":c1");
 	}
 
@@ -90,7 +90,7 @@ public final class EchoEntityState {
 	}
 
 	public static boolean isGhostProjectile(Entity entity) {
-		return entity != null && (entity.getTags().contains(EchoManager.ECHO_PROJECTILE_TAG)
+		return entity != null && (entity.entityTags().contains(EchoManager.ECHO_PROJECTILE_TAG)
 				|| marker(entity).equals(projectileMarker()));
 	}
 

@@ -26,9 +26,9 @@ public abstract class ProjectileMixin {
 		}
 	}
 
+	// The arguments are left out because they differ between versions (26.3 added the block position).
 	@Inject(method = "mayBreak", at = @At("HEAD"), cancellable = true)
-	private void farlandsEchoes$preventGhostBreaking(
-			ServerLevel level, CallbackInfoReturnable<Boolean> callback) {
+	private void farlandsEchoes$preventGhostBreaking(CallbackInfoReturnable<Boolean> callback) {
 		if (isGhost()) {
 			callback.setReturnValue(false);
 		}

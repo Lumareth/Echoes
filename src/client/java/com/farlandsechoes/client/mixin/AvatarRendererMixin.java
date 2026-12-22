@@ -1,5 +1,6 @@
 package com.farlandsechoes.client.mixin;
 
+import com.farlandsechoes.client.compat.ClientCompat;
 import com.farlandsechoes.EchoEntityState;
 import com.farlandsechoes.client.ClientMaskedProfiles;
 import java.util.Map;
@@ -7,7 +8,7 @@ import java.util.WeakHashMap;
 import net.minecraft.client.renderer.entity.player.AvatarRenderer;
 import net.minecraft.client.renderer.entity.state.AvatarRenderState;
 import net.minecraft.world.entity.Avatar;
-import net.minecraft.world.entity.HumanoidArm;
+import net.minecraft.world.InteractionHand;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -45,11 +46,11 @@ public abstract class AvatarRendererMixin {
 		float swingAge = animation.swingStartTick < 0 ? 7.0F
 				: entity.tickCount - animation.swingStartTick + partialTick;
 		if (swingAge >= 0.0F && swingAge <= 6.0F) {
-			state.attackTime = Math.min(1.0F, swingAge / 6.0F);
-			HumanoidArm mainArm = entity.getMainArm();
-			state.attackArm = EchoEntityState.swingsOffHand(entity) ? mainArm.getOpposite() : mainArm;
+			ClientCompat.showSwing(state,
+					EchoEntityState.swingsOffHand(entity) ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND,
+					entity.getMainArm(), Math.min(1.0F, swingAge / 6.0F));
 		} else {
-			state.attackTime = 0.0F;
+			ClientCompat.hideSwing(state);
 		}
 		int deathTime = EchoEntityState.deathTime(entity);
 		if (deathTime > 0 && !animation.dying) {
